@@ -232,83 +232,12 @@ func (p *AnthropicProvider) handleNonStreamingResponse(w http.ResponseWriter, re
 	}
 }
 
-// handleStreamingResponse converts a configured Message into Anthropic Messages
-// API server-sent events.
+// handleStreamingResponse streams the configured Message as Messages API events.
 func (p *AnthropicProvider) handleStreamingResponse(w http.ResponseWriter, response anthropic.Message) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "Streaming not supported by server", http.StatusInternalServerError)
+	events, err := buildAnthropicStream(response)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Invalid streaming response fixture: %v", err), http.StatusInternalServerError)
 		return
 	}
-
-	sendEvent := func(event string, data any) {
-		encoded, err := json.Marshal(data)
-		if err != nil {
-			return
-		}
-		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, encoded)
-		flusher.Flush()
-	}
-
-	startMessage := map[string]any{
-		"id":            response.ID,
-		"type":          "message",
-		"role":          "assistant",
-		"model":         response.Model,
-		"content":       []any{},
-		"stop_reason":   nil,
-		"stop_sequence": nil,
-		"usage": map[string]any{
-			"input_tokens":  response.Usage.InputTokens,
-			"output_tokens": int64(0),
-		},
-	}
-	sendEvent("message_start", map[string]any{"type": "message_start", "message": startMessage})
-
-	for index, block := range response.Content {
-		switch block.Type {
-		case "text":
-			sendEvent("content_block_start", map[string]any{
-				"type": "content_block_start", "index": index,
-				"content_block": map[string]any{"type": "text", "text": ""},
-			})
-			sendEvent("content_block_delta", map[string]any{
-				"type": "content_block_delta", "index": index,
-				"delta": map[string]any{"type": "text_delta", "text": block.Text},
-			})
-		case "tool_use":
-			sendEvent("content_block_start", map[string]any{
-				"type": "content_block_start", "index": index,
-				"content_block": map[string]any{
-					"type": "tool_use", "id": block.ID, "name": block.Name,
-					"input": map[string]any{},
-				},
-			})
-			sendEvent("content_block_delta", map[string]any{
-				"type": "content_block_delta", "index": index,
-				"delta": map[string]any{
-					"type": "input_json_delta", "partial_json": string(block.Input),
-				},
-			})
-		default:
-			continue
-		}
-		sendEvent("content_block_stop", map[string]any{
-			"type": "content_block_stop", "index": index,
-		})
-	}
-
-	sendEvent("message_delta", map[string]any{
-		"type": "message_delta",
-		"delta": map[string]any{
-			"stop_reason": response.StopReason, "stop_sequence": response.StopSequence,
-		},
-		"usage": map[string]any{"output_tokens": response.Usage.OutputTokens},
-	})
-	sendEvent("message_stop", map[string]any{"type": "message_stop"})
+	writeSSE(w, events)
 }

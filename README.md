@@ -317,6 +317,28 @@ Usage follows `stream_options.include_usage`:
   the request asks for one. mockllm never invents token counts. Non-streaming
   responses still marshal a missing `usage` as zeros, as before.
 
+### Anthropic Messages
+
+The stream sends, in order:
+
+1. `message_start` with the configured message, `content: []`,
+   `stop_reason: null` and the configured `usage` with `output_tokens: 0`. This
+   is where `input_tokens`, `cache_read_input_tokens`,
+   `cache_creation_input_tokens`, `cache_creation` and `service_tier` arrive,
+   which is also where the SDKs read them.
+2. One `ping`.
+3. Per content block, `content_block_start`, its deltas and `content_block_stop`:
+   - `text`: one `citations_delta` per configured citation, then one `text_delta` per word.
+   - `thinking`: one `thinking_delta` per word, then one `signature_delta`.
+   - `tool_use` and `server_tool_use`: the block opens with `"input": {}`, then
+     an empty `input_json_delta` (as the API sends) and the compacted input in
+     fragments.
+   - Any other block type, such as `redacted_thinking`, arrives whole in
+     `content_block_start`.
+4. `message_delta` with `stop_reason`, `stop_sequence` and the cumulative usage
+   (`input_tokens`, both cache counts, `output_tokens`, `server_tool_use`).
+5. `message_stop`.
+
 ## Usage
 
 ```go
