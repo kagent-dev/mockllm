@@ -10,6 +10,11 @@ A simple mock LLM server for end-to-end testing. Provides request/response mocki
 - Anthropic Messages API (streaming and non-streaming)
 - Exact and contains matching
 - Optional header matching (e.g., tenant ID, API key, custom headers)
+- Multi-turn matching on tool call ids, tool presence and the Nth call of a conversation
+- Streams split the way the real APIs split them, with usage and token details
+- Provider-format errors, scripted failures and mid-stream failures
+- Recorded requests for comparison with client telemetry
+- Optional fixed delays
 - Tool/function calls support
 - JSON configuration files
 
@@ -585,6 +590,43 @@ client := openai.NewClient(
 )
 ```
 
+## Delays
+
+By default mockllm answers immediately. A mock can add fixed latency so that
+`gen_ai.client.inference.duration` and time-to-first-chunk measurements see
+stable values:
+
+```json
+{
+  "name": "slow-stream",
+  "match": {"match_type": "contains", "message": {"role": "user", "content": "Hello"}},
+  "response": {"...": "..."},
+  "delay": {"first_byte_ms": 150, "between_chunks_ms": 20}
+}
+```
+
+- `first_byte_ms`: waited before anything is written, headers included. It
+  also applies to scripted errors.
+- `between_chunks_ms`: waited between two SSE events of a stream. Non-streaming
+  responses ignore it.
+
+Both default to 0. A client that cancels during a delay ends the request.
+
+A stream then takes `first_byte_ms + (events - 1) × between_chunks_ms`. The
+semantic conventions measure time to first chunk up to the first event that
+carries output (text, reasoning, tool-call names or arguments), not up to the
+first byte. With these delays that is `first_byte_ms + k × between_chunks_ms`,
+where k is the number of events before it:
+
+| Stream | First event with output | k |
+| --- | --- | --- |
+| Chat Completions, text | first content delta, after the role chunk | 1 |
+| Chat Completions, tool calls only | first chunk, which names the first tool | 0 |
+| Anthropic, text or thinking first | first `text_delta` / `thinking_delta`, after `message_start`, `ping` and `content_block_start` | 3 |
+| Anthropic, `tool_use` first | `content_block_start` naming the tool | 2 |
+| Responses, text | first `response.output_text.delta`, after `response.created`, `response.in_progress`, `response.output_item.added` and `response.content_part.added` | 4 |
+| Responses, function call first | `response.output_item.added` naming the function | 2 |
+
 ## Inspecting received requests
 
 The server records every request it receives on a provider endpoint, in
@@ -645,7 +687,14 @@ A body that is not valid JSON is recorded as a JSON string. Requests to
 - `openai_response.go` — OpenAI handler (Responses API)
 - `openai_embeddings.go` — OpenAI handler (Embeddings API)
 - `anthropic.go` — Anthropic handler
-- `server_test.go` — Integration tests
+- `openai_stream.go`, `anthropic_stream.go` — Translate a configured response into the provider's stream events
+- `sse.go` — SSE writing, deterministic text and argument splitting, mid-stream failures
+- `matching.go`, `match_options.go` — Match evaluation, closest-mock reporting, multi-turn matchers
+- `errors.go` — Provider error formats, scripted error kinds, request ids
+- `response_metadata.go` — Per-response ids, model echo and optional fields
+- `requests.go` — Received-request log and its HTTP endpoint
+- `delay.go` — Fixed delays
+- `*_test.go` — Behavior tests through the official SDKs
 - `testdata/` — Test fixtures
 
 ## Dependencies
@@ -659,4 +708,3 @@ A body that is not valid JSON is recorded as a JSON string. Requests to
 - Matching is exact/contains on the last message or input, plus headers, tool call ids, tool presence and call position
 - **Does not mock hosted tools (e.g. OpenAI file search, code execution) calls, reasoning, and MCP calls**
 - Conversations are tracked only by counting calls; mockllm keeps no other conversation state
-- No latency simulation

@@ -51,6 +51,10 @@ func (p *OpenAIEmbeddingProvider) Handle(w http.ResponseWriter, r *http.Request)
 
 	markMatched(r, mock.Name)
 
+	if !sleepContext(r.Context(), mock.Delay.firstByte()) {
+		return
+	}
+
 	if mock.Error != nil {
 		writeOpenAIMockError(w, *mock.Error)
 		return

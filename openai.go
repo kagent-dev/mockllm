@@ -59,6 +59,10 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 
 	markMatched(r, mock.Name)
 
+	if !sleepContext(r.Context(), mock.Delay.firstByte()) {
+		return
+	}
+
 	if mock.Error != nil {
 		writeOpenAIMockError(w, *mock.Error)
 		return
@@ -67,7 +71,7 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 	response := fillChatCompletion(mock.Response, requestBody.Model)
 	isStream, _ := rawMap["stream"].(bool)
 	if isStream {
-		p.handleStreamingResponse(w, response, streamIncludesUsage(rawMap), mock.StreamError)
+		p.handleStreamingResponse(w, r, response, streamIncludesUsage(rawMap), mock.StreamError, mock.Delay)
 	} else {
 		p.handleNonStreamingResponse(w, response)
 	}
@@ -185,7 +189,7 @@ func (p *OpenAIProvider) handleNonStreamingResponse(w http.ResponseWriter, respo
 
 // handleStreamingResponse streams the configured response as Chat Completions
 // chunks. A stream error cuts the connection, as a dropped OpenAI stream does.
-func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, response openai.ChatCompletion, includeUsage bool, streamError *StreamError) {
+func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, r *http.Request, response openai.ChatCompletion, includeUsage bool, streamError *StreamError, delay *Delay) {
 	events, err := buildChatCompletionStream(response, includeUsage)
 	if err != nil {
 		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("mockllm: invalid streaming response in mock: %v", err)))
@@ -195,7 +199,7 @@ func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, response
 	if streamError != nil {
 		failure = &sseFailure{afterEvents: streamError.AfterChunks}
 	}
-	writeSSE(w, events, failure)
+	writeSSE(w, r, events, failure, delay.betweenChunks())
 }
 
 func streamIncludesUsage(rawRequest map[string]any) bool {

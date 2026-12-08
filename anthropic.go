@@ -72,6 +72,10 @@ func (p *AnthropicProvider) Handle(w http.ResponseWriter, r *http.Request) {
 
 	markMatched(r, mock.Name)
 
+	if !sleepContext(r.Context(), mock.Delay.firstByte()) {
+		return
+	}
+
 	if mock.Error != nil {
 		resolved, err := resolveAnthropicError(*mock.Error)
 		if err != nil {
@@ -84,7 +88,7 @@ func (p *AnthropicProvider) Handle(w http.ResponseWriter, r *http.Request) {
 
 	response := fillAnthropicMessage(mock.Response, requestBody.Model)
 	if stream, _ := rawMap["stream"].(bool); stream {
-		p.handleStreamingResponse(w, response, mock.StreamError)
+		p.handleStreamingResponse(w, r, response, mock.StreamError, mock.Delay)
 	} else {
 		p.handleNonStreamingResponse(w, response)
 	}
@@ -291,7 +295,7 @@ func (p *AnthropicProvider) handleNonStreamingResponse(w http.ResponseWriter, re
 
 // handleStreamingResponse streams the configured Message as Messages API
 // events. A stream error ends the stream with an error event, as the API does.
-func (p *AnthropicProvider) handleStreamingResponse(w http.ResponseWriter, response anthropic.Message, streamError *StreamError) {
+func (p *AnthropicProvider) handleStreamingResponse(w http.ResponseWriter, r *http.Request, response anthropic.Message, streamError *StreamError, delay *Delay) {
 	events, err := buildAnthropicStream(response)
 	if err != nil {
 		writeAnthropicError(w, anthropicInternalError(fmt.Sprintf("mockllm: invalid streaming response in mock: %v", err)))
@@ -314,5 +318,5 @@ func (p *AnthropicProvider) handleStreamingResponse(w http.ResponseWriter, respo
 		})
 		failure = &sseFailure{afterEvents: streamError.AfterChunks, event: &sseEvent{name: "error", data: data}}
 	}
-	writeSSE(w, events, failure)
+	writeSSE(w, r, events, failure, delay.betweenChunks())
 }

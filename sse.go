@@ -3,6 +3,7 @@ package mockllm
 import (
 	"fmt"
 	"net/http"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -24,7 +25,10 @@ type sseFailure struct {
 // writeSSE writes events in order and flushes after each one. A failure
 // always happens before the last event, so a failed stream never looks
 // complete.
-func writeSSE(w http.ResponseWriter, events []sseEvent, failure *sseFailure) {
+//
+// interval is waited between two events; a client that goes away ends the
+// stream.
+func writeSSE(w http.ResponseWriter, r *http.Request, events []sseEvent, failure *sseFailure, interval time.Duration) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming not supported by server", http.StatusInternalServerError)
@@ -41,6 +45,9 @@ func writeSSE(w http.ResponseWriter, events []sseEvent, failure *sseFailure) {
 		failAt = max(0, min(failure.afterEvents, len(events)-1))
 	}
 	for i, event := range events {
+		if i > 0 && !sleepContext(r.Context(), interval) {
+			return
+		}
 		if i == failAt {
 			if failure.event == nil {
 				// Aborting the handler closes the connection without ending

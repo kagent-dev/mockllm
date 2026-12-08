@@ -55,6 +55,8 @@ type OpenAIMock struct {
 	Error *MockError `json:"error,omitempty"`
 	// StreamError makes a streamed Response fail part way.
 	StreamError *StreamError `json:"stream_error,omitempty"`
+	// Delay adds fixed latency before the first byte and between stream events.
+	Delay *Delay `json:"delay,omitempty"`
 }
 
 type OpenAIResponseRequestMatch struct {
@@ -81,6 +83,8 @@ type OpenAIResponseMock struct {
 	Error *MockError `json:"error,omitempty"`
 	// StreamError makes a streamed Response fail part way.
 	StreamError *StreamError `json:"stream_error,omitempty"`
+	// Delay adds fixed latency before the first byte and between stream events.
+	Delay *Delay `json:"delay,omitempty"`
 }
 
 type AnthropicRequestMatch struct {
@@ -109,6 +113,8 @@ type AnthropicMock struct {
 	Error *MockError `json:"error,omitempty"`
 	// StreamError makes a streamed Response fail part way.
 	StreamError *StreamError `json:"stream_error,omitempty"`
+	// Delay adds fixed latency before the first byte and between stream events.
+	Delay *Delay `json:"delay,omitempty"`
 }
 
 type OpenAIEmbeddingRequestMatch struct {
@@ -124,4 +130,6 @@ type OpenAIEmbeddingMock struct {
 	Response openai.CreateEmbeddingResponse `json:"response"` // OpenAI embeddings response to return
 	// Error, when set, is returned instead of Response.
 	Error *MockError `json:"error,omitempty"`
+	// Delay adds fixed latency before the first byte. BetweenChunksMS does not apply.
+	Delay *Delay `json:"delay,omitempty"`
 }

@@ -70,6 +70,10 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 
 	markMatched(r, mock.Name)
 
+	if !sleepContext(r.Context(), mock.Delay.firstByte()) {
+		return
+	}
+
 	if mock.Error != nil {
 		writeOpenAIMockError(w, *mock.Error)
 		return
@@ -79,7 +83,7 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 	response := fillResponse(mock.Response, requestModel)
 	isStream, _ := rawMap["stream"].(bool)
 	if isStream {
-		p.handleResponsesStreamingResponse(w, response, mock.StreamError)
+		p.handleResponsesStreamingResponse(w, r, response, mock.StreamError, mock.Delay)
 	} else {
 		p.handleNonStreamingResponse(w, response)
 	}
@@ -233,7 +237,7 @@ func (p *OpenAIResponseProvider) handleNonStreamingResponse(w http.ResponseWrite
 // handleResponsesStreamingResponse sends a streaming SSE response for
 // Responses API. A stream error ends the stream with an error event before
 // response.completed.
-func (p *OpenAIResponseProvider) handleResponsesStreamingResponse(w http.ResponseWriter, response responses.Response, streamError *StreamError) {
+func (p *OpenAIResponseProvider) handleResponsesStreamingResponse(w http.ResponseWriter, r *http.Request, response responses.Response, streamError *StreamError, delay *Delay) {
 	built, err := buildResponseStream(response)
 	if err != nil {
 		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("Invalid streaming response fixture: %v", err)))
@@ -265,7 +269,7 @@ func (p *OpenAIResponseProvider) handleResponsesStreamingResponse(w http.Respons
 		})
 		failure = &sseFailure{afterEvents: after, event: &sseEvent{name: "error", data: data}}
 	}
-	writeSSE(w, events, failure)
+	writeSSE(w, r, events, failure, delay.betweenChunks())
 }
 
 // streamEvent separates semantic event construction from SSE framing.
