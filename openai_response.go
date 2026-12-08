@@ -68,6 +68,8 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	markMatched(r, mock.Name)
+
 	if mock.Error != nil {
 		writeOpenAIMockError(w, *mock.Error)
 		return

@@ -70,6 +70,8 @@ func (p *AnthropicProvider) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	markMatched(r, mock.Name)
+
 	if mock.Error != nil {
 		resolved, err := resolveAnthropicError(*mock.Error)
 		if err != nil {

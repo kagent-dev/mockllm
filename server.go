@@ -21,6 +21,7 @@ type Server struct {
 	openaiResponseProvider  *OpenAIResponseProvider
 	openaiEmbeddingProvider *OpenAIEmbeddingProvider
 	anthropicProvider       *AnthropicProvider
+	requests                *requestLog
 	router                  *mux.Router
 	listener                net.Listener
 	httpServer              *http.Server
@@ -34,6 +35,7 @@ func NewServer(config Config) *Server {
 		openaiResponseProvider:  NewOpenAIResponseProvider(slices.Clone(config.OpenAIResponse)),
 		openaiEmbeddingProvider: NewOpenAIEmbeddingProvider(slices.Clone(config.OpenAIEmbeddings)),
 		anthropicProvider:       NewAnthropicProvider(slices.Clone(config.Anthropic)),
+		requests:                &requestLog{},
 	}
 }
 
@@ -123,17 +125,25 @@ func (s *Server) setupRoutes() {
 	// Health check
 	r.HandleFunc("/health", s.handleHealth).Methods("GET")
 
+	openaiRoute := func(handler http.HandlerFunc) http.HandlerFunc {
+		return s.requests.record("openai", withRequestID(openAIRequestIDHeader, newOpenAIRequestID, handler))
+	}
+
 	// OpenAI Chat Completions API
-	r.HandleFunc("/v1/chat/completions", withRequestID(openAIRequestIDHeader, newOpenAIRequestID, s.openaiProvider.Handle)).Methods("POST")
+	r.HandleFunc("/v1/chat/completions", openaiRoute(s.openaiProvider.Handle)).Methods("POST")
 
 	// OpenAI Responses API
-	r.HandleFunc("/v1/responses", withRequestID(openAIRequestIDHeader, newOpenAIRequestID, s.openaiResponseProvider.Handle)).Methods("POST")
+	r.HandleFunc("/v1/responses", openaiRoute(s.openaiResponseProvider.Handle)).Methods("POST")
 
 	// OpenAI Embeddings API
-	r.HandleFunc("/v1/embeddings", withRequestID(openAIRequestIDHeader, newOpenAIRequestID, s.openaiEmbeddingProvider.Handle)).Methods("POST")
+	r.HandleFunc("/v1/embeddings", openaiRoute(s.openaiEmbeddingProvider.Handle)).Methods("POST")
 
 	// Anthropic Messages API
-	r.HandleFunc("/v1/messages", withRequestID(anthropicRequestIDHeader, newAnthropicRequestID, s.anthropicProvider.Handle)).Methods("POST")
+	r.HandleFunc("/v1/messages", s.requests.record("anthropic", withRequestID(anthropicRequestIDHeader, newAnthropicRequestID, s.anthropicProvider.Handle))).Methods("POST")
+
+	// Received requests, for tests that compare them with the client's telemetry
+	r.HandleFunc(requestsPath, s.handleListRequests).Methods("GET")
+	r.HandleFunc(requestsPath, s.handleResetRequests).Methods("DELETE")
 
 	r.NotFoundHandler = http.HandlerFunc(s.handleNotFound)
 	r.MethodNotAllowedHandler = http.HandlerFunc(s.handleMethodNotAllowed)

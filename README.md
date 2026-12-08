@@ -527,6 +527,57 @@ client := openai.NewClient(
 )
 ```
 
+## Inspecting received requests
+
+The server records every request it receives on a provider endpoint, in
+order: the provider (`openai` or `anthropic`), method, path, headers, raw body,
+and whether a mock matched and which one. A test can compare them with the
+spans its client recorded, for example request parameters such as
+`temperature`, `max_tokens` or tool definitions, and the `traceparent` header.
+
+From Go:
+
+```go
+server := mockllm.NewServer(config)
+baseURL, _ := server.Start(ctx)
+
+// ... exercise the client ...
+
+for _, req := range server.Requests() {
+    fmt.Println(req.Provider, req.Path, req.MatchedMock, req.Headers.Get("traceparent"))
+    var body struct {
+        Temperature float64 `json:"temperature"`
+    }
+    _ = req.DecodeBody(&body)
+}
+server.ResetRequests()
+```
+
+Over HTTP, which also works for the `mockllm` binary:
+
+```bash
+curl -s http://127.0.0.1:8080/mockllm/requests     # list, oldest first
+curl -s -X DELETE http://127.0.0.1:8080/mockllm/requests   # reset
+```
+
+Each entry looks like this:
+
+```json
+{
+  "provider": "openai",
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "headers": {"Traceparent": ["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"]},
+  "body": {"model": "gpt-4o-mini", "temperature": 0.2, "messages": []},
+  "matched": true,
+  "matched_mock": "weather",
+  "received_at": "2026-12-08T10:00:00Z"
+}
+```
+
+A body that is not valid JSON is recorded as a JSON string. Requests to
+`/health` and `/mockllm/requests` are not recorded.
+
 ## Project Structure
 
 - `server.go` — HTTP server, routing, lifecycle
