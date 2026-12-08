@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -50,10 +49,7 @@ type recordedRequestRef struct {
 // provider sees it.
 func (l *requestLog) record(provider string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			body = nil
-		}
+		body, _ := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(bytes.NewReader(body))
 
 		recordedBody := json.RawMessage(body)
@@ -124,9 +120,7 @@ const requestsPath = "/mockllm/requests"
 
 func (s *Server) handleListRequests(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(s.Requests()); err != nil {
-		writeEndpointError(w, http.StatusInternalServerError, "api_error", fmt.Sprintf("mockllm: failed to encode requests: %v", err))
-	}
+	_ = json.NewEncoder(w).Encode(s.Requests())
 }
 
 func (s *Server) handleResetRequests(w http.ResponseWriter, _ *http.Request) {

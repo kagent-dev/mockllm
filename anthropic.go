@@ -70,19 +70,7 @@ func (p *AnthropicProvider) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	markMatched(r, mock.Name)
-
-	if !sleepContext(r.Context(), mock.Delay.firstByte()) {
-		return
-	}
-
-	if mock.Error != nil {
-		resolved, err := resolveAnthropicError(*mock.Error)
-		if err != nil {
-			writeAnthropicError(w, anthropicInternalError(fmt.Sprintf("mockllm: invalid error in mock: %v", err)))
-			return
-		}
-		writeAnthropicError(w, resolved)
+	if !beginMockResponse(w, r, mock.Name, mock.Delay, mock.Error, writeAnthropicMockError) {
 		return
 	}
 
@@ -160,14 +148,10 @@ func (p *AnthropicProvider) findMatchingMock(request anthropic.MessageNewParams,
 			checks = append(checks, matchCheck{name: "tool_names", ok: anthropicHasToolNames(mock.Match.ToolNames, request)})
 		}
 		checks = append(checks, headerChecks(mock.Match.Headers, r.Header)...)
-		checks = append(checks, conversationChecks(r, mock.Match.ToolCallID, toolUseIDs, mock.Match.HasTools, len(request.Tools) > 0, mock.Match.Call)...)
+		checks = append(checks, mock.Match.checks(r, toolUseIDs, len(request.Tools) > 0)...)
 		evaluations[i] = mockEvaluation{name: mock.Name, checks: checks}
 	}
-	index, closest := pickMock(evaluations)
-	if index < 0 {
-		return nil, closest
-	}
-	return &p.mocks[index], nil
+	return pickMock(p.mocks, evaluations)
 }
 
 // anthropicToolResultIDs returns the tool_use ids that the last message
@@ -303,11 +287,7 @@ func (p *AnthropicProvider) handleStreamingResponse(w http.ResponseWriter, r *ht
 	}
 	var failure *sseFailure
 	if streamError != nil {
-		mockError := MockError{Kind: ErrorKindOverloaded}
-		if streamError.Error != nil {
-			mockError = *streamError.Error
-		}
-		resolved, err := resolveAnthropicError(mockError)
+		resolved, err := resolveStreamError(*streamError, ErrorKindOverloaded, resolveAnthropicError)
 		if err != nil {
 			writeAnthropicError(w, anthropicInternalError(fmt.Sprintf("mockllm: invalid stream error in mock: %v", err)))
 			return

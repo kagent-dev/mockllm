@@ -126,18 +126,19 @@ func callNumber(r *http.Request, call CallMatch) (int, bool) {
 	return 0, false
 }
 
-// conversationChecks evaluates the matchers shared by every chat-like API.
-func conversationChecks(r *http.Request, toolCallID string, actualToolCallIDs []string, hasTools *bool, actualHasTools bool, call *CallMatch) []matchCheck {
+// checks evaluates the conversation matchers against a request that answers
+// the tool calls toolCallIDs and offers tools when hasTools is true.
+func (m ConversationMatch) checks(r *http.Request, toolCallIDs []string, hasTools bool) []matchCheck {
 	var checks []matchCheck
-	if toolCallID != "" {
-		checks = append(checks, matchCheck{name: "tool_call_id", ok: slices.Contains(actualToolCallIDs, toolCallID)})
+	if m.ToolCallID != "" {
+		checks = append(checks, matchCheck{name: "tool_call_id", ok: slices.Contains(toolCallIDs, m.ToolCallID)})
 	}
-	if hasTools != nil {
-		checks = append(checks, matchCheck{name: "has_tools", ok: *hasTools == actualHasTools})
+	if m.HasTools != nil {
+		checks = append(checks, matchCheck{name: "has_tools", ok: *m.HasTools == hasTools})
 	}
-	if call != nil {
-		position, found := callNumber(r, *call)
-		checks = append(checks, matchCheck{name: call.describe(position, found), ok: found && position == call.N})
+	if m.Call != nil {
+		position, found := callNumber(r, *m.Call)
+		checks = append(checks, matchCheck{name: m.Call.describe(position, found), ok: found && position == m.Call.N})
 	}
 	return checks
 }

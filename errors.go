@@ -197,6 +197,33 @@ func writeJSONError(w http.ResponseWriter, e resolvedError, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
+func writeOpenAIMockError(w http.ResponseWriter, mockError MockError) {
+	resolved, err := resolveOpenAIError(mockError)
+	if err != nil {
+		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("mockllm: invalid error in mock: %v", err)))
+		return
+	}
+	writeOpenAIError(w, resolved)
+}
+
+func writeAnthropicMockError(w http.ResponseWriter, mockError MockError) {
+	resolved, err := resolveAnthropicError(mockError)
+	if err != nil {
+		writeAnthropicError(w, anthropicInternalError(fmt.Sprintf("mockllm: invalid error in mock: %v", err)))
+		return
+	}
+	writeAnthropicError(w, resolved)
+}
+
+// resolveStreamError resolves the error a failing stream reports, which is
+// defaultKind unless the mock sets one.
+func resolveStreamError(streamError StreamError, defaultKind ErrorKind, resolve func(MockError) (resolvedError, error)) (resolvedError, error) {
+	if streamError.Error != nil {
+		return resolve(*streamError.Error)
+	}
+	return resolve(MockError{Kind: defaultKind})
+}
+
 func openAIInvalidRequest(message string) resolvedError {
 	return resolvedError{status: http.StatusBadRequest, errType: "invalid_request_error", text: message}
 }

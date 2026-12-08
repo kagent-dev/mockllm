@@ -49,14 +49,7 @@ func (p *OpenAIEmbeddingProvider) Handle(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	markMatched(r, mock.Name)
-
-	if !sleepContext(r.Context(), mock.Delay.firstByte()) {
-		return
-	}
-
-	if mock.Error != nil {
-		writeOpenAIMockError(w, *mock.Error)
+	if !beginMockResponse(w, r, mock.Name, mock.Delay, mock.Error, writeOpenAIMockError) {
 		return
 	}
 
@@ -85,11 +78,7 @@ func (p *OpenAIEmbeddingProvider) findMatchingMock(request openai.EmbeddingNewPa
 			headerChecks(mock.Match.Headers, headers)...,
 		)}
 	}
-	index, closest := pickMock(evaluations)
-	if index < 0 {
-		return nil, closest
-	}
-	return &p.mocks[index], nil
+	return pickMock(p.mocks, evaluations)
 }
 
 func (p *OpenAIEmbeddingProvider) requestsMatch(expected OpenAIEmbeddingRequestMatch, actual openai.EmbeddingNewParams) bool {

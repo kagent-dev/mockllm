@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 // matchCheck is the result of one match criterion of a mock.
@@ -56,19 +57,35 @@ func listOrNone(items []string) string {
 	return strings.Join(items, ", ")
 }
 
-// pickMock returns the index of the first matching evaluation, or -1 and the
-// evaluation that satisfied the most criteria, if any satisfied at least one.
-func pickMock(evaluations []mockEvaluation) (int, *mockEvaluation) {
+// pickMock returns the first mock whose evaluation matched or, when none did,
+// the evaluation that satisfied the most criteria, if any satisfied at least
+// one. evaluations[i] belongs to mocks[i].
+func pickMock[T any](mocks []T, evaluations []mockEvaluation) (*T, *mockEvaluation) {
 	var closest *mockEvaluation
 	for i := range evaluations {
 		if evaluations[i].matched() {
-			return i, nil
+			return &mocks[i], nil
 		}
 		if evaluations[i].score() > 0 && (closest == nil || evaluations[i].score() > closest.score()) {
 			closest = &evaluations[i]
 		}
 	}
-	return -1, closest
+	return nil, closest
+}
+
+// beginMockResponse records which mock matched, waits for its first-byte
+// delay and writes its scripted error, if any. It reports whether the handler
+// should go on to write the response.
+func beginMockResponse(w http.ResponseWriter, r *http.Request, name string, delay *Delay, mockError *MockError, writeMockError func(http.ResponseWriter, MockError)) bool {
+	markMatched(r, name)
+	if !sleepContext(r.Context(), delay.firstByte()) {
+		return false
+	}
+	if mockError != nil {
+		writeMockError(w, *mockError)
+		return false
+	}
+	return true
 }
 
 func headerChecks(expected []HeaderMatch, actual http.Header) []matchCheck {
@@ -98,14 +115,10 @@ func quote(s string) string {
 	const limit = 200
 	if len(s) > limit {
 		cut := limit
-		for cut > 0 && !isRuneStart(s[cut]) {
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
 			cut--
 		}
 		s = s[:cut] + "…"
 	}
 	return fmt.Sprintf("%q", s)
-}
-
-func isRuneStart(b byte) bool {
-	return b&0xC0 != 0x80
 }

@@ -34,6 +34,7 @@ Current implementation uses these core types:
 - `Config`: Root configuration containing arrays of OpenAI and Anthropic mocks
 - `OpenAIMock`, `OpenAIResponseMock`, and `OpenAIEmbeddingMock` Maps OpenAI requests to responses using official SDK types
 - `AnthropicMock`: Maps Anthropic requests to responses using official SDK types
+- `MockBehavior`: The `error`, `stream_error` and `delay` fields shared by the chat-like mocks
 
 ### Matching
 
@@ -41,6 +42,7 @@ Current implementation uses these core types:
 - `HeaderMatch`: Defines a header matching rule (name, value, match type)
 - `OpenAIRequestMatch` and `OpenAIResponseRequestMatch`: Defines how to match OpenAI requests (match type + message + optional headers)
 - `AnthropicRequestMatch`: Defines how to match Anthropic requests (match type + message + optional headers, system substrings, and advertised tool names)
+- `ConversationMatch`: The `tool_call_id`, `has_tools` and `call` matchers shared by the chat-like match types
 - `CallMatch`: Matches the Nth call of a conversation keyed by a header or a body field
 
 ## API Coverage

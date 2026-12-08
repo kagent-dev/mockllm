@@ -57,14 +57,7 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	markMatched(r, mock.Name)
-
-	if !sleepContext(r.Context(), mock.Delay.firstByte()) {
-		return
-	}
-
-	if mock.Error != nil {
-		writeOpenAIMockError(w, *mock.Error)
+	if !beginMockResponse(w, r, mock.Name, mock.Delay, mock.Error, writeOpenAIMockError) {
 		return
 	}
 
@@ -75,15 +68,6 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.handleNonStreamingResponse(w, response)
 	}
-}
-
-func writeOpenAIMockError(w http.ResponseWriter, mockError MockError) {
-	resolved, err := resolveOpenAIError(mockError)
-	if err != nil {
-		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("mockllm: invalid error in mock: %v", err)))
-		return
-	}
-	writeOpenAIError(w, resolved)
 }
 
 // findMatchingMock returns the first mock that matches the request or, when
@@ -97,14 +81,10 @@ func (p *OpenAIProvider) findMatchingMock(request openai.ChatCompletionNewParams
 			checks = append(checks, matchCheck{name: "message", ok: p.requestsMatch(mock.Match, request)})
 		}
 		checks = append(checks, headerChecks(mock.Match.Headers, r.Header)...)
-		checks = append(checks, conversationChecks(r, mock.Match.ToolCallID, toolCallIDs, mock.Match.HasTools, len(request.Tools) > 0, mock.Match.Call)...)
+		checks = append(checks, mock.Match.checks(r, toolCallIDs, len(request.Tools) > 0)...)
 		evaluations[i] = mockEvaluation{name: mock.Name, checks: checks}
 	}
-	index, closest := pickMock(evaluations)
-	if index < 0 {
-		return nil, closest
-	}
-	return &p.mocks[index], nil
+	return pickMock(p.mocks, evaluations)
 }
 
 // trailingChatToolCallIDs returns the ids of the tool results that end the
