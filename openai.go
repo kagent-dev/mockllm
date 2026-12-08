@@ -70,11 +70,7 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isStream {
-		includeUsage := false
-		if opts, ok := rawMap["stream_options"].(map[string]interface{}); ok {
-			includeUsage, _ = opts["include_usage"].(bool)
-		}
-		p.handleStreamingResponse(w, mock.Response, includeUsage)
+		p.handleStreamingResponse(w, mock.Response, streamIncludesUsage(rawMap))
 	} else {
 		p.handleNonStreamingResponse(w, mock.Response)
 	}
@@ -144,125 +140,18 @@ func (p *OpenAIProvider) handleNonStreamingResponse(w http.ResponseWriter, respo
 	}
 }
 
-// handleStreamingResponse sends a streaming SSE response
+// handleStreamingResponse streams the configured response as Chat Completions chunks.
 func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, response openai.ChatCompletion, includeUsage bool) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "Streaming not supported by server", http.StatusInternalServerError)
+	events, err := buildChatCompletionStream(response, includeUsage)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Invalid streaming response fixture: %v", err), http.StatusInternalServerError)
 		return
 	}
+	writeSSE(w, events)
+}
 
-	// Helper to send a chunk
-	sendChunk := func(chunk openai.ChatCompletionChunk) {
-		jsonBytes, err := json.Marshal(chunk)
-		if err != nil {
-			fmt.Printf("Failed to encode chunk: %v\n", err)
-			return
-		}
-		fmt.Fprintf(w, "data: %s\n\n", jsonBytes)
-		flusher.Flush()
-	}
-
-	// 1. Initial chunk with role
-	chunk1 := openai.ChatCompletionChunk{
-		ID:      response.ID,
-		Object:  "chat.completion.chunk",
-		Created: response.Created,
-		Model:   response.Model,
-		Choices: []openai.ChatCompletionChunkChoice{
-			{
-				Index: 0,
-				Delta: openai.ChatCompletionChunkChoiceDelta{
-					Role: string(response.Choices[0].Message.Role),
-				},
-			},
-		},
-	}
-	sendChunk(chunk1)
-
-	// 2. Content chunk
-	chunk2 := openai.ChatCompletionChunk{
-		ID:      response.ID,
-		Object:  "chat.completion.chunk",
-		Created: response.Created,
-		Model:   response.Model,
-		Choices: []openai.ChatCompletionChunkChoice{
-			{
-				Index: 0,
-				Delta: openai.ChatCompletionChunkChoiceDelta{
-					Content: response.Choices[0].Message.Content,
-				},
-			},
-		},
-	}
-	sendChunk(chunk2)
-
-	// 2.5 ToolCalls chunk
-	if len(response.Choices[0].Message.ToolCalls) > 0 {
-		var toolCallDeltas []openai.ChatCompletionChunkChoiceDeltaToolCall
-		for i, tc := range response.Choices[0].Message.ToolCalls {
-			toolCallDeltas = append(toolCallDeltas, openai.ChatCompletionChunkChoiceDeltaToolCall{
-				Index: int64(i),
-				ID:    tc.ID,
-				Type:  tc.Type,
-				Function: openai.ChatCompletionChunkChoiceDeltaToolCallFunction{
-					Name:      tc.Function.Name,
-					Arguments: tc.Function.Arguments,
-				},
-			})
-		}
-
-		chunkTool := openai.ChatCompletionChunk{
-			ID:      response.ID,
-			Object:  "chat.completion.chunk",
-			Created: response.Created,
-			Model:   response.Model,
-			Choices: []openai.ChatCompletionChunkChoice{
-				{
-					Index: 0,
-					Delta: openai.ChatCompletionChunkChoiceDelta{
-						ToolCalls: toolCallDeltas,
-					},
-				},
-			},
-		}
-		sendChunk(chunkTool)
-	}
-
-	// 3. Finish reason chunk
-	chunk3 := openai.ChatCompletionChunk{
-		ID:      response.ID,
-		Object:  "chat.completion.chunk",
-		Created: response.Created,
-		Model:   response.Model,
-		Choices: []openai.ChatCompletionChunkChoice{
-			{
-				Index:        0,
-				Delta:        openai.ChatCompletionChunkChoiceDelta{},
-				FinishReason: response.Choices[0].FinishReason,
-			},
-		},
-	}
-	sendChunk(chunk3)
-
-	// 3.5 Usage chunk
-	if includeUsage {
-		sendChunk(openai.ChatCompletionChunk{
-			ID:      response.ID,
-			Object:  "chat.completion.chunk",
-			Created: response.Created,
-			Model:   response.Model,
-			Choices: []openai.ChatCompletionChunkChoice{},
-			Usage:   response.Usage,
-		})
-	}
-
-	// 4. DONE
-	fmt.Fprint(w, "data: [DONE]\n\n")
-	flusher.Flush()
+func streamIncludesUsage(rawRequest map[string]any) bool {
+	options, _ := rawRequest["stream_options"].(map[string]any)
+	includeUsage, _ := options["include_usage"].(bool)
+	return includeUsage
 }

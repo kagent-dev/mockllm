@@ -283,28 +283,19 @@ func TestOpenAICompletionMock(t *testing.T) {
 		assert.Equal(t, "Hello! How can I help you today?", resp.Choices[0].Message.Content)
 	})
 
-	// Test streaming response (tool calls)
-	t.Run("streaming", func(t *testing.T) {
+	t.Run("Given a tool call response, when it is streamed, assert that the accumulated tool call has the full arguments", func(t *testing.T) {
 		stream := client.Chat.Completions.NewStreaming(t.Context(), toolCallRequest)
-
-		var receivedToolCalls []openai.ChatCompletionChunkChoiceDeltaToolCall
-
+		var accumulator openai.ChatCompletionAccumulator
 		for stream.Next() {
-			evt := stream.Current()
-			if len(evt.Choices) > 0 {
-				if len(evt.Choices[0].Delta.ToolCalls) > 0 {
-					receivedToolCalls = append(receivedToolCalls, evt.Choices[0].Delta.ToolCalls...)
-				}
-			}
+			accumulator.AddChunk(stream.Current())
 		}
+		require.NoError(t, stream.Err())
 
-		if err := stream.Err(); err != nil {
-			t.Fatalf("Stream error: %v", err)
-		}
-
-		require.Len(t, receivedToolCalls, 1)
-		assert.Equal(t, "calculate", receivedToolCalls[0].Function.Name)
-		assert.Equal(t, `{"expression": "2+2"}`, receivedToolCalls[0].Function.Arguments)
+		require.Len(t, accumulator.Choices, 1)
+		toolCalls := accumulator.Choices[0].Message.ToolCalls
+		require.Len(t, toolCalls, 1)
+		assert.Equal(t, "calculate", toolCalls[0].Function.Name)
+		assert.Equal(t, `{"expression": "2+2"}`, toolCalls[0].Function.Arguments)
 	})
 }
 

@@ -278,6 +278,45 @@ Simple linear search through mocks:
 - **Streaming**: Server-Sent Events (SSE) for Chat Completions, Responses, and Anthropic Messages APIs
 - Uses official SDK response types directly
 
+## Streaming
+
+You configure one final response per mock. When a request sets `"stream": true`,
+mockllm turns that response into the events the real API would stream, so a
+client that accumulates the stream (for example openai-go's
+`ChatCompletionAccumulator`) rebuilds the configured response exactly. Every
+split is deterministic: the same mock always produces the same bytes.
+
+Text is split on word boundaries: each fragment is one word together with the
+whitespace before it. Tool-call arguments are split into fragments of at most 4
+characters (runes, never bytes).
+
+### OpenAI Chat Completions
+
+For each choice the stream sends:
+
+1. A first delta with `role: "assistant"`, `content: ""` and `refusal: null`.
+   When the message has no text and only tool calls, `content` is `null` and
+   this delta also announces the first tool call, as the API does.
+2. One delta per word of `content`, then of `refusal`.
+3. Per tool call, a delta with `index`, `id`, `type: "function"`,
+   `function.name` and `function.arguments: ""`, then deltas that carry only
+   `index` and an `arguments` fragment.
+4. A chunk with an empty delta and the choice's `finish_reason`.
+
+`service_tier` and `system_fingerprint` are repeated on every chunk when the
+response configures them.
+
+Usage follows `stream_options.include_usage`:
+
+- When the request sets `"stream_options": {"include_usage": true}`, every chunk
+  carries `"usage": null`, and one extra chunk with `"choices": []` and the
+  configured `usage` (including `prompt_tokens_details` and
+  `completion_tokens_details`) comes right before `data: [DONE]`.
+- Without the option, no chunk has a `usage` field.
+- If the configured response has no `usage`, no usage chunk is sent even when
+  the request asks for one. mockllm never invents token counts. Non-streaming
+  responses still marshal a missing `usage` as zeros, as before.
+
 ## Usage
 
 ```go
