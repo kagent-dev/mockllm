@@ -148,6 +148,14 @@ type sseFrame struct {
 // readSSE parses a raw event stream into frames.
 func readSSE(t *testing.T, body io.Reader) []sseFrame {
 	t.Helper()
+	frames, err := readSSEFrames(body)
+	require.NoError(t, err)
+	return frames
+}
+
+// readSSEFrames parses frames until the body ends and returns the read error,
+// so that a test can tell a cut connection from a complete stream.
+func readSSEFrames(body io.Reader) ([]sseFrame, error) {
 	var frames []sseFrame
 	var current sseFrame
 	scanner := bufio.NewScanner(body)
@@ -166,8 +174,7 @@ func readSSE(t *testing.T, body io.Reader) []sseFrame {
 			current.Data = strings.TrimPrefix(line, "data: ")
 		}
 	}
-	require.NoError(t, scanner.Err())
-	return frames
+	return frames, scanner.Err()
 }
 
 // postRaw sends a JSON body and returns the raw response.

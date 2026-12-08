@@ -236,7 +236,7 @@ func TestStreamingHandlerSSEFramingAndValidation(t *testing.T) {
 	valid := responseFixture(t, `[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}]`)
 	recorder := httptest.NewRecorder()
 	provider := NewOpenAIResponseProvider(nil)
-	provider.handleResponsesStreamingResponse(recorder, valid)
+	provider.handleResponsesStreamingResponse(recorder, valid, nil)
 
 	result := recorder.Result()
 	assert.Equal(t, http.StatusOK, result.StatusCode)
@@ -247,7 +247,7 @@ func TestStreamingHandlerSSEFramingAndValidation(t *testing.T) {
 
 	malformed := responseFixture(t, `[{"type":"message","status":"completed","role":"assistant","content":[]}]`)
 	recorder = httptest.NewRecorder()
-	provider.handleResponsesStreamingResponse(recorder, malformed)
+	provider.handleResponsesStreamingResponse(recorder, malformed, nil)
 	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), "output[0] message id is required")
 	assert.NotEqual(t, "text/event-stream", recorder.Header().Get("Content-Type"), "validation must happen before SSE headers")

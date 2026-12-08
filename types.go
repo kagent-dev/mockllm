@@ -42,6 +42,10 @@ type OpenAIMock struct {
 	Name     string                `json:"name"`     // identifier for this mock
 	Match    OpenAIRequestMatch    `json:"match"`    // Match type and value
 	Response openai.ChatCompletion `json:"response"` // OpenAI response to return (ChatCompletion or ChatCompletionChunk)
+	// Error, when set, is returned instead of Response.
+	Error *MockError `json:"error,omitempty"`
+	// StreamError makes a streamed Response fail part way.
+	StreamError *StreamError `json:"stream_error,omitempty"`
 }
 
 type OpenAIResponseRequestMatch struct {
@@ -55,6 +59,10 @@ type OpenAIResponseMock struct {
 	Name     string                     `json:"name"`     // identifier for this mock
 	Match    OpenAIResponseRequestMatch `json:"match"`    // Match type and value
 	Response responses.Response         `json:"response"` // OpenAI Responses API response to return
+	// Error, when set, is returned instead of Response.
+	Error *MockError `json:"error,omitempty"`
+	// StreamError makes a streamed Response fail part way.
+	StreamError *StreamError `json:"stream_error,omitempty"`
 }
 
 type AnthropicRequestMatch struct {
@@ -70,6 +78,10 @@ type AnthropicMock struct {
 	Name     string                `json:"name"`     // identifier for this mock
 	Match    AnthropicRequestMatch `json:"match"`    // Match type and value
 	Response anthropic.Message     `json:"response"` // Anthropic response to return (Message or streaming event)
+	// Error, when set, is returned instead of Response.
+	Error *MockError `json:"error,omitempty"`
+	// StreamError makes a streamed Response fail part way.
+	StreamError *StreamError `json:"stream_error,omitempty"`
 }
 
 type OpenAIEmbeddingRequestMatch struct {
@@ -83,4 +95,6 @@ type OpenAIEmbeddingMock struct {
 	Name     string                         `json:"name"`     // identifier for this mock
 	Match    OpenAIEmbeddingRequestMatch    `json:"match"`    // Match type and value
 	Response openai.CreateEmbeddingResponse `json:"response"` // OpenAI embeddings response to return
+	// Error, when set, is returned instead of Response.
+	Error *MockError `json:"error,omitempty"`
 }

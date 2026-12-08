@@ -28,7 +28,7 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 	// Parse request body to check for stream
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to read body: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("Failed to read body: %v", err)))
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
@@ -37,7 +37,7 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 	// ResponseNewParams type also does not contain streaming field like ChatCompletionNewParams
 	var rawMap map[string]interface{}
 	if err := json.Unmarshal(bodyBytes, &rawMap); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("We could not parse the JSON body of your request: %v", err)))
 		return
 	}
 
@@ -48,36 +48,53 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 	// Re-marshal the patched JSON
 	patchedBytes, err := json.Marshal(rawMap)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to marshal patched request: %v", err), http.StatusInternalServerError)
+		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("Failed to marshal patched request: %v", err)))
 		return
 	}
 
 	// Parse the patched request into SDK type
 	var requestBody responses.ResponseNewParams
 	if err := json.Unmarshal(patchedBytes, &requestBody); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("We could not parse the JSON body of your request: %v", err)))
 		return
 	}
 
-	// Find a matching mock
-	mock := p.findMatchingResponseMock(requestBody, r.Header)
+	mock, closest := p.findMatchingResponseMock(requestBody, r.Header)
 	if mock == nil {
-		http.Error(w, fmt.Sprintf("No matching mock found. Request: %s",
-			string(bodyBytes)), http.StatusNotFound)
+		writeOpenAIError(w, resolvedError{
+			status: http.StatusNotFound, errType: "invalid_request_error", code: "mock_not_found",
+			text: noMatchMessage("OpenAI Responses", r, summarizeResponsesRequest(rawMap), len(p.mocks), closest),
+		})
 		return
 	}
 
-	// Return the response
-	isStream := false
-	if streamVal, ok := rawMap["stream"].(bool); ok {
-		isStream = streamVal
+	if mock.Error != nil {
+		writeOpenAIMockError(w, *mock.Error)
+		return
 	}
 
+	isStream, _ := rawMap["stream"].(bool)
 	if isStream {
-		p.handleResponsesStreamingResponse(w, mock.Response)
+		p.handleResponsesStreamingResponse(w, mock.Response, mock.StreamError)
 	} else {
 		p.handleNonStreamingResponse(w, mock.Response)
 	}
+}
+
+func summarizeResponsesRequest(rawRequest map[string]any) string {
+	stream, _ := rawRequest["stream"].(bool)
+	summary := fmt.Sprintf("model %q, stream %t", rawRequest["model"], stream)
+	switch input := rawRequest["input"].(type) {
+	case string:
+		summary += ", input " + quote(input)
+	case []any:
+		summary += fmt.Sprintf(", %d input items", len(input))
+		if len(input) > 0 {
+			last, _ := json.Marshal(input[len(input)-1])
+			summary += ", last item " + quote(string(last))
+		}
+	}
+	return summary
 }
 
 // patchResponseInputType adds "type": "message" to input items that are missing it
@@ -109,14 +126,21 @@ func patchResponseInputType(rawMap map[string]interface{}) {
 	}
 }
 
-// findMatchingResponseMock finds the first mock that matches the Responses API request
-func (p *OpenAIResponseProvider) findMatchingResponseMock(request responses.ResponseNewParams, headers http.Header) *OpenAIResponseMock {
-	for _, mock := range p.mocks {
-		if p.responseRequestsMatch(mock.Match, request) && headersMatch(mock.Match.Headers, headers) {
-			return &mock
-		}
+// findMatchingResponseMock returns the first mock that matches the request
+// or, when none does, the evaluation of the one that came closest.
+func (p *OpenAIResponseProvider) findMatchingResponseMock(request responses.ResponseNewParams, headers http.Header) (*OpenAIResponseMock, *mockEvaluation) {
+	evaluations := make([]mockEvaluation, len(p.mocks))
+	for i, mock := range p.mocks {
+		evaluations[i] = mockEvaluation{name: mock.Name, checks: append(
+			[]matchCheck{{name: "input", ok: p.responseRequestsMatch(mock.Match, request)}},
+			headerChecks(mock.Match.Headers, headers)...,
+		)}
 	}
-	return nil
+	index, closest := pickMock(evaluations)
+	if index < 0 {
+		return nil, closest
+	}
+	return &p.mocks[index], nil
 }
 
 // responseRequestsMatch checks if two Responses API requests are equivalent
@@ -179,39 +203,45 @@ func (p *OpenAIResponseProvider) responseRequestsMatch(expected OpenAIResponseRe
 func (p *OpenAIResponseProvider) handleNonStreamingResponse(w http.ResponseWriter, response any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to encode response: %v", err), http.StatusInternalServerError)
-	}
+	_ = json.NewEncoder(w).Encode(response)
 }
 
-// handleResponsesStreamingResponse sends a streaming SSE response for Responses API
-func (p *OpenAIResponseProvider) handleResponsesStreamingResponse(w http.ResponseWriter, response responses.Response) {
-	events, err := buildResponseStream(response)
+// handleResponsesStreamingResponse sends a streaming SSE response for
+// Responses API. A stream error ends the stream with an error event before
+// response.completed.
+func (p *OpenAIResponseProvider) handleResponsesStreamingResponse(w http.ResponseWriter, response responses.Response, streamError *StreamError) {
+	built, err := buildResponseStream(response)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Invalid streaming response fixture: %v", err), http.StatusInternalServerError)
+		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("Invalid streaming response fixture: %v", err)))
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "Streaming not supported by server", http.StatusInternalServerError)
-		return
+	events := make([]sseEvent, 0, len(built)+1)
+	for _, event := range built {
+		events = append(events, sseEvent{name: event.eventType, data: event.data})
 	}
+	events = append(events, sseEvent{data: []byte("[DONE]")})
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-
-	for _, event := range events {
-		fmt.Fprintf(w, "event: %s\n", event.eventType)
-		fmt.Fprintf(w, "data: %s\n\n", event.data)
-		flusher.Flush()
+	var failure *sseFailure
+	if streamError != nil {
+		mockError := MockError{Kind: ErrorKindServerError}
+		if streamError.Error != nil {
+			mockError = *streamError.Error
+		}
+		resolved, err := resolveOpenAIError(mockError)
+		if err != nil {
+			writeOpenAIError(w, openAIInternalError(fmt.Sprintf("mockllm: invalid stream error in mock: %v", err)))
+			return
+		}
+		// The last two events are response.completed and [DONE].
+		after := max(0, min(streamError.AfterChunks, len(events)-2))
+		data, _ := json.Marshal(map[string]any{
+			"type": "error", "sequence_number": after,
+			"code": nullIfEmpty(resolved.code), "message": resolved.text, "param": nullIfEmpty(resolved.param),
+		})
+		failure = &sseFailure{afterEvents: after, event: &sseEvent{name: "error", data: data}}
 	}
-
-	fmt.Fprint(w, "data: [DONE]\n\n")
-	flusher.Flush()
+	writeSSE(w, events, failure)
 }
 
 // streamEvent separates semantic event construction from SSE framing.

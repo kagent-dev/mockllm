@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -27,49 +28,12 @@ type Server struct {
 
 // NewServer creates a new mock LLM server with the given config
 func NewServer(config Config) *Server {
-	// Convert config to provider mocks
-	var openaiMocks []OpenAIMock
-	for _, mock := range config.OpenAI {
-		openaiMocks = append(openaiMocks, OpenAIMock{
-			Name:     mock.Name,
-			Match:    mock.Match,
-			Response: mock.Response,
-		})
-	}
-
-	var openaiResponseMocks []OpenAIResponseMock
-	for _, mock := range config.OpenAIResponse {
-		openaiResponseMocks = append(openaiResponseMocks, OpenAIResponseMock{
-			Name:     mock.Name,
-			Match:    mock.Match,
-			Response: mock.Response,
-		})
-	}
-
-	var openaiEmbeddingMocks []OpenAIEmbeddingMock
-	for _, mock := range config.OpenAIEmbeddings {
-		openaiEmbeddingMocks = append(openaiEmbeddingMocks, OpenAIEmbeddingMock{
-			Name:     mock.Name,
-			Match:    mock.Match,
-			Response: mock.Response,
-		})
-	}
-
-	var anthropicMocks []AnthropicMock
-	for _, mock := range config.Anthropic {
-		anthropicMocks = append(anthropicMocks, AnthropicMock{
-			Name:     mock.Name,
-			Match:    mock.Match,
-			Response: mock.Response,
-		})
-	}
-
 	return &Server{
 		config:                  config,
-		openaiProvider:          NewOpenAIProvider(openaiMocks),
-		openaiResponseProvider:  NewOpenAIResponseProvider(openaiResponseMocks),
-		openaiEmbeddingProvider: NewOpenAIEmbeddingProvider(openaiEmbeddingMocks),
-		anthropicProvider:       NewAnthropicProvider(anthropicMocks),
+		openaiProvider:          NewOpenAIProvider(slices.Clone(config.OpenAI)),
+		openaiResponseProvider:  NewOpenAIResponseProvider(slices.Clone(config.OpenAIResponse)),
+		openaiEmbeddingProvider: NewOpenAIEmbeddingProvider(slices.Clone(config.OpenAIEmbeddings)),
+		anthropicProvider:       NewAnthropicProvider(slices.Clone(config.Anthropic)),
 	}
 }
 
@@ -160,19 +124,19 @@ func (s *Server) setupRoutes() {
 	r.HandleFunc("/health", s.handleHealth).Methods("GET")
 
 	// OpenAI Chat Completions API
-	r.HandleFunc("/v1/chat/completions", s.openaiProvider.Handle).Methods("POST")
+	r.HandleFunc("/v1/chat/completions", withRequestID(openAIRequestIDHeader, newOpenAIRequestID, s.openaiProvider.Handle)).Methods("POST")
 
 	// OpenAI Responses API
-	r.HandleFunc("/v1/responses", s.openaiResponseProvider.Handle).Methods("POST")
+	r.HandleFunc("/v1/responses", withRequestID(openAIRequestIDHeader, newOpenAIRequestID, s.openaiResponseProvider.Handle)).Methods("POST")
 
 	// OpenAI Embeddings API
-	r.HandleFunc("/v1/embeddings", s.openaiEmbeddingProvider.Handle).Methods("POST")
+	r.HandleFunc("/v1/embeddings", withRequestID(openAIRequestIDHeader, newOpenAIRequestID, s.openaiEmbeddingProvider.Handle)).Methods("POST")
 
 	// Anthropic Messages API
-	r.HandleFunc("/v1/messages", s.anthropicProvider.Handle).Methods("POST")
+	r.HandleFunc("/v1/messages", withRequestID(anthropicRequestIDHeader, newAnthropicRequestID, s.anthropicProvider.Handle)).Methods("POST")
 
-	// Debug route
 	r.NotFoundHandler = http.HandlerFunc(s.handleNotFound)
+	r.MethodNotAllowedHandler = http.HandlerFunc(s.handleMethodNotAllowed)
 
 	s.router = r
 }
@@ -193,16 +157,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusNotFound)
+const supportedEndpoints = "POST /v1/chat/completions, POST /v1/responses, POST /v1/embeddings (OpenAI) and POST /v1/messages (Anthropic)"
 
-	if err := json.NewEncoder(w).Encode(map[string]any{
-		"error":  "Endpoint not found",
-		"path":   r.URL.Path,
-		"method": r.Method,
-		"hint":   "Supported: /v1/chat/completions (OpenAI), /v1/embeddings (OpenAI Embeddings), /v1/responses (OpenAI Responses API), /v1/messages (Anthropic)",
-	}); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to encode response: %v", err), http.StatusInternalServerError)
-	}
+// handleNotFound answers unknown endpoints with a body that both the OpenAI
+// and the Anthropic SDKs decode as their API error.
+func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	writeEndpointError(w, http.StatusNotFound, "not_found_error",
+		fmt.Sprintf("mockllm: unknown endpoint %s %s. Supported: %s.", r.Method, r.URL.Path, supportedEndpoints))
+}
+
+func (s *Server) handleMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
+	writeEndpointError(w, http.StatusMethodNotAllowed, "invalid_request_error",
+		fmt.Sprintf("mockllm: method %s is not allowed on %s. Supported: %s.", r.Method, r.URL.Path, supportedEndpoints))
+}
+
+func writeEndpointError(w http.ResponseWriter, status int, errType, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": errType, "message": message, "param": nil, "code": nil},
+	})
 }

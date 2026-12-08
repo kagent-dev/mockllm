@@ -270,7 +270,7 @@ Simple linear search through mocks:
    - **Body**: Exact JSON comparison or string contains check on last message/input
    - **Headers** (optional): All specified header rules must match
 4. Return the response from the first matching mock
-5. Return 404 if no match found
+5. Return a 404 in the provider's error format if no mock matches (see [Errors](#errors))
 
 ## Response Types
 
@@ -348,6 +348,92 @@ empty delta), and each function call's arguments as several
 `response.function_call_arguments.delta` fragments. `response.completed`
 carries the configured response, including its `usage`.
 
+## Errors
+
+Every error mockllm returns uses the provider's JSON error format and the
+HTTP status the provider would use, so SDKs decode it into their typed API
+error (`*openai.Error`, `*anthropic.Error`, `openai.APIStatusError`, ...).
+
+- OpenAI endpoints answer `{"error": {"message", "type", "param", "code"}}`
+  and set an `x-request-id` header on every response.
+- The Anthropic endpoint answers
+  `{"type": "error", "error": {"type", "message"}, "request_id"}` and sets the
+  same id in a `request-id` header on every response.
+- Unknown endpoints and wrong methods get a 404 or 405 with
+  `{"type": "error", "error": {...}}`, which both SDKs decode.
+
+### No matching mock
+
+A request that no mock matches gets a 404 (OpenAI code `mock_not_found`,
+Anthropic `not_found_error`). The message says what was received and which mock
+came closest, that is, which one satisfied the most match criteria:
+
+```text
+mockllm: no OpenAI Chat Completions mock matched POST /v1/chat/completions (model "gpt-4o-mini",
+stream false, 1 messages, last message role "user" and content "Hello world").
+Closest mock: "hello-tenant-a", which matched message; did not match headers.
+```
+
+### Scripted errors
+
+Set `error` on a mock to return an error instead of `response`. Streaming
+requests get the same HTTP error before any event, as with the real APIs.
+
+```json
+{
+  "name": "rate-limited",
+  "match": {"match_type": "contains", "message": {"role": "user", "content": "Hello"}},
+  "error": {"kind": "rate_limit", "retry_after": 20}
+}
+```
+
+`kind` fills in the provider's defaults:
+
+| `kind` | OpenAI | Anthropic |
+| --- | --- | --- |
+| `rate_limit` | 429, type `requests`, code `rate_limit_exceeded` | 429 `rate_limit_error` |
+| `context_length_exceeded` | 400 `invalid_request_error`, code `context_length_exceeded`, param `messages` | 400 `invalid_request_error`, `prompt is too long: 210000 tokens > 200000 maximum` |
+| `authentication` | 401 `invalid_request_error`, code `invalid_api_key` | 401 `authentication_error` |
+| `server_error` | 500 `server_error` | 500 `api_error` |
+| `overloaded` | 503 `service_unavailable_error`, code `server_is_overloaded` | 529 `overloaded_error` |
+
+Other fields override the defaults or describe an error without a kind:
+
+- `status`: HTTP status. Required when `kind` is not set. On Anthropic the
+  error type then follows the status (for example 413 gives `request_too_large`).
+- `type`, `message`: the error's type and message.
+- `code`, `param`: OpenAI only.
+- `retry_after`: seconds, sent as the `retry-after` header.
+- `headers`: extra response headers, for example `{"x-should-retry": "false"}`.
+
+The SDKs retry 429 and 5xx responses on their own, and every retry gets the
+same error. Turn retries off in tests with `option.WithMaxRetries(0)`.
+
+### Failing streams
+
+`stream_error` lets a streamed response start normally and fail part way.
+`after_chunks` is the number of SSE events sent before the failure; the stream
+always fails before its final event, so it never looks complete.
+
+```json
+{
+  "name": "drops-mid-stream",
+  "match": {"match_type": "contains", "message": {"role": "user", "content": "Hello"}},
+  "response": {"...": "..."},
+  "stream_error": {"after_chunks": 3, "error": {"kind": "overloaded"}}
+}
+```
+
+- OpenAI Chat Completions cuts the connection: no `data: [DONE]`, and the
+  client sees an unexpected EOF. `error` is ignored.
+- Anthropic sends `event: error` with
+  `{"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}`
+  (or the configured `error`) and ends the stream.
+- The Responses API sends an `error` event with the configured `code` and
+  `message` (default `server_error`) instead of `response.completed`.
+
+Non-streaming requests to a mock with `stream_error` get the normal response.
+
 ## Usage
 
 ```go
@@ -387,4 +473,3 @@ client := openai.NewClient(
 - **Does not mock hosted tools (e.g. OpenAI file search, code execution) calls, reasoning, and MCP calls**
 - No stateful conversation tracking
 - No latency simulation
-- No error injection

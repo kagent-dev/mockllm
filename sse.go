@@ -14,8 +14,17 @@ type sseEvent struct {
 	data []byte
 }
 
-// writeSSE writes events in order and flushes after each one.
-func writeSSE(w http.ResponseWriter, events []sseEvent) {
+// sseFailure ends a stream early: after afterEvents events it either sends
+// event and stops, or, when event is nil, drops the connection.
+type sseFailure struct {
+	afterEvents int
+	event       *sseEvent
+}
+
+// writeSSE writes events in order and flushes after each one. A failure
+// always happens before the last event, so a failed stream never looks
+// complete.
+func writeSSE(w http.ResponseWriter, events []sseEvent, failure *sseFailure) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming not supported by server", http.StatusInternalServerError)
@@ -27,7 +36,22 @@ func writeSSE(w http.ResponseWriter, events []sseEvent) {
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 
-	for _, event := range events {
+	failAt := -1
+	if failure != nil {
+		failAt = max(0, min(failure.afterEvents, len(events)-1))
+	}
+	for i, event := range events {
+		if i == failAt {
+			if failure.event == nil {
+				// Aborting the handler closes the connection without ending
+				// the chunked body, so the client sees a truncated stream.
+				panic(http.ErrAbortHandler)
+			}
+			if writeSSEEvent(w, *failure.event) == nil {
+				flusher.Flush()
+			}
+			return
+		}
 		if err := writeSSEEvent(w, event); err != nil {
 			return
 		}

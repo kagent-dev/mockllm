@@ -29,7 +29,7 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 	// This is due to a limitation on the ChatCompletionNewParams type in the SDK
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to read body: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("Failed to read body: %v", err)))
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
@@ -37,53 +37,84 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 	// Check for stream: true in raw JSON
 	var rawMap map[string]interface{}
 	if err := json.Unmarshal(bodyBytes, &rawMap); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("We could not parse the JSON body of your request: %v", err)))
 		return
 	}
 
 	// Parse the incoming request into SDK type
 	var requestBody openai.ChatCompletionNewParams
 	if err := json.NewDecoder(bytes.NewBuffer(bodyBytes)).Decode(&requestBody); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("We could not parse the JSON body of your request: %v", err)))
 		return
 	}
 
-	// Find a matching mock
-	mock := p.findMatchingMock(requestBody, r.Header)
+	mock, closest := p.findMatchingMock(requestBody, r.Header)
 	if mock == nil {
-		requestBodyBytes, err := json.MarshalIndent(requestBody, "", "  ")
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to encode request body: %v", err),
-				http.StatusInternalServerError)
-			return
-		}
-
-		http.Error(w, fmt.Sprintf("No matching mock found. Request: %s",
-			string(requestBodyBytes)), http.StatusNotFound)
+		writeOpenAIError(w, resolvedError{
+			status: http.StatusNotFound, errType: "invalid_request_error", code: "mock_not_found",
+			text: noMatchMessage("OpenAI Chat Completions", r, summarizeChatRequest(requestBody, rawMap), len(p.mocks), closest),
+		})
 		return
 	}
 
-	// Return the response
-	isStream := false
-	if streamVal, ok := rawMap["stream"].(bool); ok {
-		isStream = streamVal
+	if mock.Error != nil {
+		writeOpenAIMockError(w, *mock.Error)
+		return
 	}
 
+	isStream, _ := rawMap["stream"].(bool)
 	if isStream {
-		p.handleStreamingResponse(w, mock.Response, streamIncludesUsage(rawMap))
+		p.handleStreamingResponse(w, mock.Response, streamIncludesUsage(rawMap), mock.StreamError)
 	} else {
 		p.handleNonStreamingResponse(w, mock.Response)
 	}
 }
 
-// findMatchingMock finds the first mock that matches the request
-func (p *OpenAIProvider) findMatchingMock(request openai.ChatCompletionNewParams, headers http.Header) *OpenAIMock {
-	for _, mock := range p.mocks {
-		if p.requestsMatch(mock.Match, request) && headersMatch(mock.Match.Headers, headers) {
-			return &mock
-		}
+func writeOpenAIMockError(w http.ResponseWriter, mockError MockError) {
+	resolved, err := resolveOpenAIError(mockError)
+	if err != nil {
+		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("mockllm: invalid error in mock: %v", err)))
+		return
 	}
-	return nil
+	writeOpenAIError(w, resolved)
+}
+
+// findMatchingMock returns the first mock that matches the request or, when
+// none does, the evaluation of the one that came closest.
+func (p *OpenAIProvider) findMatchingMock(request openai.ChatCompletionNewParams, headers http.Header) (*OpenAIMock, *mockEvaluation) {
+	evaluations := make([]mockEvaluation, len(p.mocks))
+	for i, mock := range p.mocks {
+		evaluations[i] = mockEvaluation{name: mock.Name, checks: append(
+			[]matchCheck{{name: "message", ok: p.requestsMatch(mock.Match, request)}},
+			headerChecks(mock.Match.Headers, headers)...,
+		)}
+	}
+	index, closest := pickMock(evaluations)
+	if index < 0 {
+		return nil, closest
+	}
+	return &p.mocks[index], nil
+}
+
+func summarizeChatRequest(request openai.ChatCompletionNewParams, rawRequest map[string]any) string {
+	stream, _ := rawRequest["stream"].(bool)
+	summary := fmt.Sprintf("model %q, stream %t, %d messages", request.Model, stream, len(request.Messages))
+	if len(request.Messages) == 0 {
+		return summary
+	}
+	last := request.Messages[len(request.Messages)-1]
+	role := "unknown"
+	if r := last.GetRole(); r != nil {
+		role = *r
+	}
+	summary += fmt.Sprintf(", last message role %q", role)
+	if last.OfTool != nil {
+		summary += fmt.Sprintf(" with tool_call_id %q", last.OfTool.ToolCallID)
+	}
+	if text, ok := last.GetContent().AsAny().(*string); ok && text != nil {
+		summary += " and content " + quote(*text)
+	}
+	return summary
 }
 
 // requestsMatch checks if two requests are equivalent
@@ -134,20 +165,22 @@ func (p *OpenAIProvider) requestsMatch(expected OpenAIRequestMatch, actual opena
 func (p *OpenAIProvider) handleNonStreamingResponse(w http.ResponseWriter, response any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to encode response: %v", err), http.StatusInternalServerError)
-	}
+	_ = json.NewEncoder(w).Encode(response)
 }
 
-// handleStreamingResponse streams the configured response as Chat Completions chunks.
-func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, response openai.ChatCompletion, includeUsage bool) {
+// handleStreamingResponse streams the configured response as Chat Completions
+// chunks. A stream error cuts the connection, as a dropped OpenAI stream does.
+func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, response openai.ChatCompletion, includeUsage bool, streamError *StreamError) {
 	events, err := buildChatCompletionStream(response, includeUsage)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Invalid streaming response fixture: %v", err), http.StatusInternalServerError)
+		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("mockllm: invalid streaming response in mock: %v", err)))
 		return
 	}
-	writeSSE(w, events)
+	var failure *sseFailure
+	if streamError != nil {
+		failure = &sseFailure{afterEvents: streamError.AfterChunks}
+	}
+	writeSSE(w, events, failure)
 }
 
 func streamIncludesUsage(rawRequest map[string]any) bool {
