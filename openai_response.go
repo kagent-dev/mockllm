@@ -278,9 +278,14 @@ func buildResponseStream(response responses.Response) ([]streamEvent, error) {
 		return nil, fmt.Errorf("response id is required")
 	}
 
-	inProgress := response
-	inProgress.Status = responses.ResponseStatusInProgress
-	inProgress.Output = []responses.ResponseOutputItemUnion{}
+	inProgress, err := toJSONObject(response)
+	if err != nil {
+		return nil, fmt.Errorf("marshal response snapshot: %w", err)
+	}
+	inProgress["status"] = string(responses.ResponseStatusInProgress)
+	inProgress["output"] = []any{}
+	// Usage is only known once the response completes.
+	inProgress["usage"] = nil
 
 	completed := response
 	completed.Status = responses.ResponseStatusCompleted
@@ -297,11 +302,10 @@ func buildResponseStream(response responses.Response) ([]streamEvent, error) {
 		return nil
 	}
 
-	if err := add("response.created", responses.ResponseCreatedEvent{SequenceNumber: sequence, Response: inProgress}); err != nil {
-		return nil, err
-	}
-	if err := add("response.in_progress", responses.ResponseInProgressEvent{SequenceNumber: sequence, Response: inProgress}); err != nil {
-		return nil, err
+	for _, eventType := range []string{"response.created", "response.in_progress"} {
+		if err := add(eventType, map[string]any{"type": eventType, "sequence_number": sequence, "response": inProgress}); err != nil {
+			return nil, err
+		}
 	}
 
 	for outputIndex, outputItem := range response.Output {
@@ -328,8 +332,10 @@ func buildResponseStream(response responses.Response) ([]streamEvent, error) {
 				if err := add("response.content_part.added", contentPartStreamPayload{Type: "response.content_part.added", SequenceNumber: sequence, ItemID: message.ID, OutputIndex: int64(outputIndex), ContentIndex: int64(contentIndex), Part: addedPart}); err != nil {
 					return nil, err
 				}
-				if err := add("response.output_text.delta", responses.ResponseTextDeltaEvent{SequenceNumber: sequence, ItemID: message.ID, OutputIndex: int64(outputIndex), ContentIndex: int64(contentIndex), Delta: content.Text, Logprobs: []responses.ResponseTextDeltaEventLogprob{}}); err != nil {
-					return nil, err
+				for _, fragment := range textDeltaFragments(content.Text) {
+					if err := add("response.output_text.delta", responses.ResponseTextDeltaEvent{SequenceNumber: sequence, ItemID: message.ID, OutputIndex: int64(outputIndex), ContentIndex: int64(contentIndex), Delta: fragment, Logprobs: []responses.ResponseTextDeltaEventLogprob{}}); err != nil {
+						return nil, err
+					}
 				}
 				if err := add("response.output_text.done", responses.ResponseTextDoneEvent{SequenceNumber: sequence, ItemID: message.ID, OutputIndex: int64(outputIndex), ContentIndex: int64(contentIndex), Text: content.Text, Logprobs: []responses.ResponseTextDoneEventLogprob{}}); err != nil {
 					return nil, err
@@ -367,8 +373,10 @@ func buildResponseStream(response responses.Response) ([]streamEvent, error) {
 			if err := add("response.output_item.added", outputItemStreamPayload{Type: "response.output_item.added", SequenceNumber: sequence, OutputIndex: int64(outputIndex), Item: addedItem}); err != nil {
 				return nil, err
 			}
-			if err := add("response.function_call_arguments.delta", responses.ResponseFunctionCallArgumentsDeltaEvent{SequenceNumber: sequence, ItemID: functionCall.ID, OutputIndex: int64(outputIndex), Delta: functionCall.Arguments}); err != nil {
-				return nil, err
+			for _, fragment := range splitRunes(functionCall.Arguments, argumentFragmentRunes) {
+				if err := add("response.function_call_arguments.delta", responses.ResponseFunctionCallArgumentsDeltaEvent{SequenceNumber: sequence, ItemID: functionCall.ID, OutputIndex: int64(outputIndex), Delta: fragment}); err != nil {
+					return nil, err
+				}
 			}
 			if err := add("response.function_call_arguments.done", functionCallArgumentsDoneStreamPayload{Type: "response.function_call_arguments.done", SequenceNumber: sequence, ItemID: functionCall.ID, OutputIndex: int64(outputIndex), Arguments: functionCall.Arguments, Name: functionCall.Name}); err != nil {
 				return nil, err
@@ -403,4 +411,13 @@ func buildResponseStream(response responses.Response) ([]streamEvent, error) {
 		return nil, err
 	}
 	return events, nil
+}
+
+// textDeltaFragments splits output text on word boundaries. Empty text still
+// gets one empty delta so that every content part has a delta event.
+func textDeltaFragments(text string) []string {
+	if fragments := splitWords(text); len(fragments) > 0 {
+		return fragments
+	}
+	return []string{""}
 }

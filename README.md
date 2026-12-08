@@ -339,6 +339,15 @@ The stream sends, in order:
    (`input_tokens`, both cache counts, `output_tokens`, `server_tool_use`).
 5. `message_stop`.
 
+### OpenAI Responses
+
+`response.created` and `response.in_progress` carry the response with
+`status: "in_progress"`, no output and `usage: null`. Each output text arrives
+as one `response.output_text.delta` per word (an empty text still gets one
+empty delta), and each function call's arguments as several
+`response.function_call_arguments.delta` fragments. `response.completed`
+carries the configured response, including its `usage`.
+
 ## Usage
 
 ```go
