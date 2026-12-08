@@ -48,7 +48,7 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mock, closest := p.findMatchingMock(requestBody, r.Header)
+	mock, closest := p.findMatchingMock(requestBody, r)
 	if mock == nil {
 		writeOpenAIError(w, resolvedError{
 			status: http.StatusNotFound, errType: "invalid_request_error", code: "mock_not_found",
@@ -84,19 +84,33 @@ func writeOpenAIMockError(w http.ResponseWriter, mockError MockError) {
 
 // findMatchingMock returns the first mock that matches the request or, when
 // none does, the evaluation of the one that came closest.
-func (p *OpenAIProvider) findMatchingMock(request openai.ChatCompletionNewParams, headers http.Header) (*OpenAIMock, *mockEvaluation) {
+func (p *OpenAIProvider) findMatchingMock(request openai.ChatCompletionNewParams, r *http.Request) (*OpenAIMock, *mockEvaluation) {
+	toolCallIDs := trailingChatToolCallIDs(request)
 	evaluations := make([]mockEvaluation, len(p.mocks))
 	for i, mock := range p.mocks {
-		evaluations[i] = mockEvaluation{name: mock.Name, checks: append(
-			[]matchCheck{{name: "message", ok: p.requestsMatch(mock.Match, request)}},
-			headerChecks(mock.Match.Headers, headers)...,
-		)}
+		var checks []matchCheck
+		if mock.Match.MatchType != "" || mock.Match.Message.GetRole() != nil {
+			checks = append(checks, matchCheck{name: "message", ok: p.requestsMatch(mock.Match, request)})
+		}
+		checks = append(checks, headerChecks(mock.Match.Headers, r.Header)...)
+		checks = append(checks, conversationChecks(r, mock.Match.ToolCallID, toolCallIDs, mock.Match.HasTools, len(request.Tools) > 0, mock.Match.Call)...)
+		evaluations[i] = mockEvaluation{name: mock.Name, checks: checks}
 	}
 	index, closest := pickMock(evaluations)
 	if index < 0 {
 		return nil, closest
 	}
 	return &p.mocks[index], nil
+}
+
+// trailingChatToolCallIDs returns the ids of the tool results that end the
+// conversation, which are the calls the request answers.
+func trailingChatToolCallIDs(request openai.ChatCompletionNewParams) []string {
+	var ids []string
+	for i := len(request.Messages) - 1; i >= 0 && request.Messages[i].OfTool != nil; i-- {
+		ids = append(ids, request.Messages[i].OfTool.ToolCallID)
+	}
+	return ids
 }
 
 func summarizeChatRequest(request openai.ChatCompletionNewParams, rawRequest map[string]any) string {

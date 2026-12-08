@@ -61,7 +61,7 @@ func (p *AnthropicProvider) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mock, closest := p.findMatchingMock(requestBody, r.Header)
+	mock, closest := p.findMatchingMock(requestBody, r)
 	if mock == nil {
 		writeAnthropicError(w, resolvedError{
 			status: http.StatusNotFound, errType: "not_found_error",
@@ -141,23 +141,44 @@ func normalizeAnthropicShorthand(body []byte) ([]byte, error) {
 
 // findMatchingMock returns the first mock that matches the request or, when
 // none does, the evaluation of the one that came closest.
-func (p *AnthropicProvider) findMatchingMock(request anthropic.MessageNewParams, headers http.Header) (*AnthropicMock, *mockEvaluation) {
+func (p *AnthropicProvider) findMatchingMock(request anthropic.MessageNewParams, r *http.Request) (*AnthropicMock, *mockEvaluation) {
+	toolUseIDs := anthropicToolResultIDs(request)
 	evaluations := make([]mockEvaluation, len(p.mocks))
 	for i, mock := range p.mocks {
-		checks := []matchCheck{{name: "message", ok: p.messageMatches(mock.Match, request)}}
+		var checks []matchCheck
+		if mock.Match.MatchType != "" || mock.Match.Message.Role != "" || len(mock.Match.Message.Content) > 0 {
+			checks = append(checks, matchCheck{name: "message", ok: p.messageMatches(mock.Match, request)})
+		}
 		if len(mock.Match.SystemContains) > 0 {
 			checks = append(checks, matchCheck{name: "system_contains", ok: anthropicSystemContains(mock.Match.SystemContains, request)})
 		}
 		if len(mock.Match.ToolNames) > 0 {
 			checks = append(checks, matchCheck{name: "tool_names", ok: anthropicHasToolNames(mock.Match.ToolNames, request)})
 		}
-		evaluations[i] = mockEvaluation{name: mock.Name, checks: append(checks, headerChecks(mock.Match.Headers, headers)...)}
+		checks = append(checks, headerChecks(mock.Match.Headers, r.Header)...)
+		checks = append(checks, conversationChecks(r, mock.Match.ToolCallID, toolUseIDs, mock.Match.HasTools, len(request.Tools) > 0, mock.Match.Call)...)
+		evaluations[i] = mockEvaluation{name: mock.Name, checks: checks}
 	}
 	index, closest := pickMock(evaluations)
 	if index < 0 {
 		return nil, closest
 	}
 	return &p.mocks[index], nil
+}
+
+// anthropicToolResultIDs returns the tool_use ids that the last message
+// answers with tool_result blocks.
+func anthropicToolResultIDs(request anthropic.MessageNewParams) []string {
+	if len(request.Messages) == 0 {
+		return nil
+	}
+	var ids []string
+	for _, part := range request.Messages[len(request.Messages)-1].Content {
+		if part.OfToolResult != nil {
+			ids = append(ids, part.OfToolResult.ToolUseID)
+		}
+	}
+	return ids
 }
 
 // requestsMatch checks if two requests are equivalent.

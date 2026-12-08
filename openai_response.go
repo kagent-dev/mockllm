@@ -59,7 +59,7 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	mock, closest := p.findMatchingResponseMock(requestBody, r.Header)
+	mock, closest := p.findMatchingResponseMock(requestBody, rawMap, r)
 	if mock == nil {
 		writeOpenAIError(w, resolvedError{
 			status: http.StatusNotFound, errType: "invalid_request_error", code: "mock_not_found",
@@ -132,19 +132,41 @@ func patchResponseInputType(rawMap map[string]interface{}) {
 
 // findMatchingResponseMock returns the first mock that matches the request
 // or, when none does, the evaluation of the one that came closest.
-func (p *OpenAIResponseProvider) findMatchingResponseMock(request responses.ResponseNewParams, headers http.Header) (*OpenAIResponseMock, *mockEvaluation) {
+func (p *OpenAIResponseProvider) findMatchingResponseMock(request responses.ResponseNewParams, rawRequest map[string]any, r *http.Request) (*OpenAIResponseMock, *mockEvaluation) {
+	callIDs := trailingFunctionCallOutputIDs(rawRequest)
+	tools, _ := rawRequest["tools"].([]any)
 	evaluations := make([]mockEvaluation, len(p.mocks))
 	for i, mock := range p.mocks {
-		evaluations[i] = mockEvaluation{name: mock.Name, checks: append(
-			[]matchCheck{{name: "input", ok: p.responseRequestsMatch(mock.Match, request)}},
-			headerChecks(mock.Match.Headers, headers)...,
-		)}
+		var checks []matchCheck
+		if mock.Match.MatchType != "" || mock.Match.Input.OfString.Valid() || len(mock.Match.Input.OfInputItemList) > 0 {
+			checks = append(checks, matchCheck{name: "input", ok: p.responseRequestsMatch(mock.Match, request)})
+		}
+		checks = append(checks, headerChecks(mock.Match.Headers, r.Header)...)
+		checks = append(checks, conversationChecks(r, mock.Match.ToolCallID, callIDs, mock.Match.HasTools, len(tools) > 0, mock.Match.Call)...)
+		evaluations[i] = mockEvaluation{name: mock.Name, checks: checks}
 	}
 	index, closest := pickMock(evaluations)
 	if index < 0 {
 		return nil, closest
 	}
 	return &p.mocks[index], nil
+}
+
+// trailingFunctionCallOutputIDs returns the call ids of the function call
+// outputs that end the input list, which are the calls the request answers.
+func trailingFunctionCallOutputIDs(rawRequest map[string]any) []string {
+	input, _ := rawRequest["input"].([]any)
+	var ids []string
+	for i := len(input) - 1; i >= 0; i-- {
+		item, _ := input[i].(map[string]any)
+		if item["type"] != "function_call_output" {
+			break
+		}
+		if callID, ok := item["call_id"].(string); ok {
+			ids = append(ids, callID)
+		}
+	}
+	return ids
 }
 
 // responseRequestsMatch checks if two Responses API requests are equivalent

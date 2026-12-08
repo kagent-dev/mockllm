@@ -32,9 +32,18 @@ type HeaderMatch struct {
 }
 
 type OpenAIRequestMatch struct {
+	// MatchType and Message match the last message. Leave both empty to match
+	// on the other criteria only.
 	MatchType MatchType                              `json:"match_type"`
 	Message   openai.ChatCompletionMessageParamUnion `json:"message"`
 	Headers   []HeaderMatch                          `json:"headers,omitempty"`
+	// ToolCallID matches when the request answers this tool call, that is,
+	// when one of the tool results at the end of the conversation has this id.
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	// HasTools matches on whether the request offers any tools.
+	HasTools *bool `json:"has_tools,omitempty"`
+	// Call matches the Nth request of a conversation.
+	Call *CallMatch `json:"call,omitempty"`
 }
 
 // OpenAIMock maps an OpenAI request to a response using official SDK types
@@ -49,9 +58,18 @@ type OpenAIMock struct {
 }
 
 type OpenAIResponseRequestMatch struct {
+	// MatchType and Input match the input. Leave both empty to match on the
+	// other criteria only.
 	MatchType MatchType                             `json:"match_type"`
 	Input     responses.ResponseNewParamsInputUnion `json:"input"` // Input to match against (typically OfString)
 	Headers   []HeaderMatch                         `json:"headers,omitempty"`
+	// ToolCallID matches when the request answers this tool call, that is,
+	// when one of the tool results at the end of the conversation has this id.
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	// HasTools matches on whether the request offers any tools.
+	HasTools *bool `json:"has_tools,omitempty"`
+	// Call matches the Nth request of a conversation.
+	Call *CallMatch `json:"call,omitempty"`
 }
 
 // OpenAIResponseMock maps an OpenAI Responses API request to a response using official SDK types
@@ -66,11 +84,20 @@ type OpenAIResponseMock struct {
 }
 
 type AnthropicRequestMatch struct {
+	// MatchType and Message match the last message. Leave both empty to match
+	// on the other criteria only.
 	MatchType      MatchType              `json:"match_type"`
 	Message        anthropic.MessageParam `json:"message"`
 	Headers        []HeaderMatch          `json:"headers,omitempty"`
 	SystemContains []string               `json:"system_contains,omitempty"`
 	ToolNames      []string               `json:"tool_names,omitempty"`
+	// ToolCallID matches when the request answers this tool call, that is,
+	// when one of the tool results at the end of the conversation has this id.
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	// HasTools matches on whether the request offers any tools.
+	HasTools *bool `json:"has_tools,omitempty"`
+	// Call matches the Nth request of a conversation.
+	Call *CallMatch `json:"call,omitempty"`
 }
 
 // AnthropicMock maps an Anthropic request to a response using official SDK types

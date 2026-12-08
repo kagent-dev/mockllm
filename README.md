@@ -36,6 +36,7 @@ Current implementation uses these core types:
 - `HeaderMatch`: Defines a header matching rule (name, value, match type)
 - `OpenAIRequestMatch` and `OpenAIResponseRequestMatch`: Defines how to match OpenAI requests (match type + message + optional headers)
 - `AnthropicRequestMatch`: Defines how to match Anthropic requests (match type + message + optional headers, system substrings, and advertised tool names)
+- `CallMatch`: Matches the Nth call of a conversation keyed by a header or a body field
 
 ## API Coverage
 
@@ -259,6 +260,54 @@ and these constraints are combined with the message and header match:
   "tool_names": ["mcp__calculator__add_numbers"]
 }
 ```
+
+### Multi-turn matching
+
+Agent tests often send the same prompt several times while the conversation
+grows. These criteria match without depending on the prompt's wording. They
+work for OpenAI Chat Completions, OpenAI Responses and Anthropic, and combine
+with every other criterion (all must match). To match on them alone, leave out
+`match_type` and `message` (or `input`).
+
+- `tool_call_id`: the request answers this tool call. It matches when one of
+  the tool results that end the conversation has this id: a trailing
+  `role: "tool"` message (Chat Completions), a `tool_result` block in the last
+  message (Anthropic, by `tool_use_id`) or a trailing `function_call_output`
+  item (Responses, by `call_id`). With parallel tool calls, any of the trailing
+  results can match.
+- `has_tools`: `true` matches requests that offer at least one tool, `false`
+  requests that offer none.
+- `call`: the Nth request of a conversation. `n` counts from 1. The
+  conversation is identified by the value of `conversation_header` or of
+  `conversation_field` (a dot path into the JSON body, such as
+  `metadata.user_id`; array elements by index). With neither, all requests to
+  the endpoint form one conversation. A request without the key does not match.
+
+```json
+[
+  {
+    "name": "plan",
+    "match": {"has_tools": true, "call": {"n": 1, "conversation_header": "X-Conversation-Id"}},
+    "response": {"...": "a tool call with id call_weather"}
+  },
+  {
+    "name": "answer-after-tool",
+    "match": {"tool_call_id": "call_weather"},
+    "response": {"...": "the final answer"}
+  },
+  {
+    "name": "second-session-turn",
+    "match": {"call": {"n": 2, "conversation_field": "metadata.user_id"}},
+    "response": {"...": "..."}
+  }
+]
+```
+
+Calls are counted over the requests the server has recorded (see
+[Inspecting received requests](#inspecting-received-requests)), so
+`ResetRequests` or `DELETE /mockllm/requests` also restarts every count.
+Providers created on their own with `NewOpenAIProvider` and friends, outside
+a `Server`, have no record, so `call` never matches there.
 
 ### Matching Algorithm
 
@@ -485,7 +534,16 @@ Other fields override the defaults or describe an error without a kind:
 - `headers`: extra response headers, for example `{"x-should-retry": "false"}`.
 
 The SDKs retry 429 and 5xx responses on their own, and every retry gets the
-same error. Turn retries off in tests with `option.WithMaxRetries(0)`.
+same error. Turn retries off in tests with `option.WithMaxRetries(0)`, or
+combine the error with the `call` matcher so that the first call fails and the
+retry succeeds:
+
+```json
+[
+  {"name": "throttled", "match": {"call": {"n": 1}}, "error": {"kind": "rate_limit", "headers": {"retry-after-ms": "10"}}},
+  {"name": "recovered", "match": {"call": {"n": 2}}, "response": {"...": "..."}}
+]
+```
 
 ### Failing streams
 
@@ -598,7 +656,7 @@ A body that is not valid JSON is recorded as a JSON string. Requests to
 
 ## Limitations
 
-- Simple matching only (exact/contains on last message/input and optional headers)
+- Matching is exact/contains on the last message or input, plus headers, tool call ids, tool presence and call position
 - **Does not mock hosted tools (e.g. OpenAI file search, code execution) calls, reasoning, and MCP calls**
-- No stateful conversation tracking
+- Conversations are tracked only by counting calls; mockllm keeps no other conversation state
 - No latency simulation
