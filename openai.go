@@ -62,11 +62,12 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	response := fillChatCompletion(mock.Response, requestBody.Model)
 	isStream, _ := rawMap["stream"].(bool)
 	if isStream {
-		p.handleStreamingResponse(w, mock.Response, streamIncludesUsage(rawMap), mock.StreamError)
+		p.handleStreamingResponse(w, response, streamIncludesUsage(rawMap), mock.StreamError)
 	} else {
-		p.handleNonStreamingResponse(w, mock.Response)
+		p.handleNonStreamingResponse(w, response)
 	}
 }
 
@@ -162,10 +163,8 @@ func (p *OpenAIProvider) requestsMatch(expected OpenAIRequestMatch, actual opena
 }
 
 // handleNonStreamingResponse sends a JSON response
-func (p *OpenAIProvider) handleNonStreamingResponse(w http.ResponseWriter, response any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(response)
+func (p *OpenAIProvider) handleNonStreamingResponse(w http.ResponseWriter, response openai.ChatCompletion) {
+	writeJSONResponse(w, writeOpenAIError, response, chatOptionalStrings...)
 }
 
 // handleStreamingResponse streams the configured response as Chat Completions

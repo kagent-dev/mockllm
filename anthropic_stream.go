@@ -91,6 +91,9 @@ func anthropicStartMessage(response anthropic.Message) (map[string]any, error) {
 		message["usage"] = usage
 	}
 	usage["output_tokens"] = 0
+	for _, path := range anthropicOptionalStrings {
+		nullEmptyString(message, path)
+	}
 	return message, nil
 }
 

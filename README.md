@@ -348,6 +348,84 @@ empty delta), and each function call's arguments as several
 `response.function_call_arguments.delta` fragments. `response.completed`
 carries the configured response, including its `usage`.
 
+## Response metadata
+
+Clients that follow the [OpenTelemetry GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai)
+record attributes from the response. mockllm returns what you configure and
+fills in only what a real response always has and the mock left out:
+
+- **`id`**: if the configured response has no `id`, every call gets a new one
+  (`chatcmpl-…`, `resp_…`, `msg_01…`), so `gen_ai.response.id` differs between
+  calls. A configured `id` is returned unchanged. All chunks of one stream share
+  one id.
+- **`model`**: if the configured response has no `model`, the requested model is
+  echoed. To make `gen_ai.response.model` differ from `gen_ai.request.model`,
+  configure the dated snapshot the API would answer with, for example a
+  request for `gpt-4o-mini` and `"model": "gpt-4o-mini-2024-07-18"` in the
+  response.
+- **`created`** (Chat Completions) and **`created_at`** (Responses) default to
+  the current time. Configure them, together with `id`, when you need
+  byte-identical streams.
+- **`service_tier`** and **`system_fingerprint`** are returned when configured,
+  streamed or not. When they are not configured they are sent as `null` rather
+  than an empty string, so a client does not record an empty
+  `gen_ai.response.service_tier`. For Anthropic the service tier is
+  `usage.service_tier`.
+
+| Attribute | OpenAI Chat Completions | OpenAI Responses | Anthropic Messages |
+| --- | --- | --- | --- |
+| `gen_ai.response.id` | `id` | `id` | `id` |
+| `gen_ai.response.model` | `model` | `model` | `model` |
+| `gen_ai.response.finish_reasons` | `choices[].finish_reason` | | `stop_reason` |
+| `gen_ai.response.service_tier` | `service_tier` | `service_tier` | `usage.service_tier` |
+| `openai.response.system_fingerprint` | `system_fingerprint` | | |
+| `gen_ai.usage.input_tokens` | `usage.prompt_tokens` | `usage.input_tokens` | `usage.input_tokens` + both cache counts |
+| `gen_ai.usage.output_tokens` | `usage.completion_tokens` | `usage.output_tokens` | `usage.output_tokens` |
+| `gen_ai.usage.cache_read.input_tokens` | `usage.prompt_tokens_details.cached_tokens` | `usage.input_tokens_details.cached_tokens` | `usage.cache_read_input_tokens` |
+| `gen_ai.usage.cache_write.input_tokens` | `usage.prompt_tokens_details.cache_write_tokens` | | `usage.cache_creation_input_tokens` |
+| `gen_ai.usage.reasoning.output_tokens` | `usage.completion_tokens_details.reasoning_tokens` | `usage.output_tokens_details.reasoning_tokens` | |
+
+### Cached and reasoning tokens
+
+Token details pass through unchanged, in streamed responses as well (the
+Chat Completions usage chunk, Anthropic's `message_start`, the Responses
+`response.completed` event).
+
+OpenAI Chat Completions:
+
+```json
+"usage": {
+  "prompt_tokens": 2000, "completion_tokens": 300, "total_tokens": 2300,
+  "prompt_tokens_details": {"cached_tokens": 1920},
+  "completion_tokens_details": {"reasoning_tokens": 256}
+}
+```
+
+OpenAI Responses:
+
+```json
+"usage": {
+  "input_tokens": 1500, "input_tokens_details": {"cached_tokens": 1024},
+  "output_tokens": 600, "output_tokens_details": {"reasoning_tokens": 512},
+  "total_tokens": 2100
+}
+```
+
+Anthropic, where `input_tokens` excludes cached tokens:
+
+```json
+"usage": {
+  "input_tokens": 25, "output_tokens": 48,
+  "cache_read_input_tokens": 1024, "cache_creation_input_tokens": 300,
+  "cache_creation": {"ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 0},
+  "service_tier": "standard"
+}
+```
+
+openai-go's `ChatCompletionAccumulator` (v3.64) does not accumulate
+`prompt_tokens_details.cache_write_tokens`; mockllm sends it in the usage
+chunk, but a client that relies on the accumulator will not see it.
+
 ## Errors
 
 Every error mockllm returns uses the provider's JSON error format and the

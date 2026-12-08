@@ -80,10 +80,11 @@ func (p *AnthropicProvider) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	response := fillAnthropicMessage(mock.Response, requestBody.Model)
 	if stream, _ := rawMap["stream"].(bool); stream {
-		p.handleStreamingResponse(w, mock.Response, mock.StreamError)
+		p.handleStreamingResponse(w, response, mock.StreamError)
 	} else {
-		p.handleNonStreamingResponse(w, mock.Response)
+		p.handleNonStreamingResponse(w, response)
 	}
 }
 
@@ -261,10 +262,8 @@ func anthropicHasToolNames(expected []string, actual anthropic.MessageNewParams)
 }
 
 // handleNonStreamingResponse sends a JSON response
-func (p *AnthropicProvider) handleNonStreamingResponse(w http.ResponseWriter, response any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(response)
+func (p *AnthropicProvider) handleNonStreamingResponse(w http.ResponseWriter, response anthropic.Message) {
+	writeJSONResponse(w, writeAnthropicError, response, anthropicOptionalStrings...)
 }
 
 // handleStreamingResponse streams the configured Message as Messages API

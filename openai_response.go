@@ -73,11 +73,13 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	requestModel, _ := rawMap["model"].(string)
+	response := fillResponse(mock.Response, requestModel)
 	isStream, _ := rawMap["stream"].(bool)
 	if isStream {
-		p.handleResponsesStreamingResponse(w, mock.Response, mock.StreamError)
+		p.handleResponsesStreamingResponse(w, response, mock.StreamError)
 	} else {
-		p.handleNonStreamingResponse(w, mock.Response)
+		p.handleNonStreamingResponse(w, response)
 	}
 }
 
@@ -200,10 +202,8 @@ func (p *OpenAIResponseProvider) responseRequestsMatch(expected OpenAIResponseRe
 }
 
 // handleNonStreamingResponse sends a JSON response
-func (p *OpenAIResponseProvider) handleNonStreamingResponse(w http.ResponseWriter, response any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(response)
+func (p *OpenAIResponseProvider) handleNonStreamingResponse(w http.ResponseWriter, response responses.Response) {
+	writeJSONResponse(w, writeOpenAIError, response, responsesOptionalStrings...)
 }
 
 // handleResponsesStreamingResponse sends a streaming SSE response for

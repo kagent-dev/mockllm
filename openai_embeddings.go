@@ -54,7 +54,7 @@ func (p *OpenAIEmbeddingProvider) Handle(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	response := mock.Response
+	response := fillEmbedding(mock.Response, requestBody.Model)
 	if requestBody.Dimensions.Value > 0 {
 		newData := make([]openai.Embedding, len(response.Data))
 		for i, data := range response.Data {
