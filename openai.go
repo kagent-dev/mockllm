@@ -70,7 +70,11 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isStream {
-		p.handleStreamingResponse(w, mock.Response)
+		includeUsage := false
+		if opts, ok := rawMap["stream_options"].(map[string]interface{}); ok {
+			includeUsage, _ = opts["include_usage"].(bool)
+		}
+		p.handleStreamingResponse(w, mock.Response, includeUsage)
 	} else {
 		p.handleNonStreamingResponse(w, mock.Response)
 	}
@@ -141,7 +145,7 @@ func (p *OpenAIProvider) handleNonStreamingResponse(w http.ResponseWriter, respo
 }
 
 // handleStreamingResponse sends a streaming SSE response
-func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, response openai.ChatCompletion) {
+func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, response openai.ChatCompletion, includeUsage bool) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -245,6 +249,18 @@ func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, response
 		},
 	}
 	sendChunk(chunk3)
+
+	// 3.5 Usage chunk
+	if includeUsage {
+		sendChunk(openai.ChatCompletionChunk{
+			ID:      response.ID,
+			Object:  "chat.completion.chunk",
+			Created: response.Created,
+			Model:   response.Model,
+			Choices: []openai.ChatCompletionChunkChoice{},
+			Usage:   response.Usage,
+		})
+	}
 
 	// 4. DONE
 	fmt.Fprint(w, "data: [DONE]\n\n")
