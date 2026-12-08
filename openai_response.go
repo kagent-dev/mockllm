@@ -28,7 +28,7 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 	// Parse request body to check for stream
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to read body: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("Failed to read body: %v", err)))
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
@@ -37,7 +37,7 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 	// ResponseNewParams type also does not contain streaming field like ChatCompletionNewParams
 	var rawMap map[string]interface{}
 	if err := json.Unmarshal(bodyBytes, &rawMap); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("We could not parse the JSON body of your request: %v", err)))
 		return
 	}
 
@@ -48,36 +48,54 @@ func (p *OpenAIResponseProvider) Handle(w http.ResponseWriter, r *http.Request) 
 	// Re-marshal the patched JSON
 	patchedBytes, err := json.Marshal(rawMap)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to marshal patched request: %v", err), http.StatusInternalServerError)
+		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("Failed to marshal patched request: %v", err)))
 		return
 	}
 
 	// Parse the patched request into SDK type
 	var requestBody responses.ResponseNewParams
 	if err := json.Unmarshal(patchedBytes, &requestBody); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("We could not parse the JSON body of your request: %v", err)))
 		return
 	}
 
-	// Find a matching mock
-	mock := p.findMatchingResponseMock(requestBody, r.Header)
+	mock, closest := p.findMatchingResponseMock(requestBody, rawMap, r)
 	if mock == nil {
-		http.Error(w, fmt.Sprintf("No matching mock found. Request: %s",
-			string(bodyBytes)), http.StatusNotFound)
+		writeOpenAIError(w, resolvedError{
+			status: http.StatusNotFound, errType: "invalid_request_error", code: "mock_not_found",
+			text: noMatchMessage("OpenAI Responses", r, summarizeResponsesRequest(rawMap), len(p.mocks), closest),
+		})
 		return
 	}
 
-	// Return the response
-	isStream := false
-	if streamVal, ok := rawMap["stream"].(bool); ok {
-		isStream = streamVal
+	if !beginMockResponse(w, r, mock.Name, mock.Delay, mock.Error, writeOpenAIMockError) {
+		return
 	}
 
+	requestModel, _ := rawMap["model"].(string)
+	response := fillResponse(mock.Response, requestModel)
+	isStream, _ := rawMap["stream"].(bool)
 	if isStream {
-		p.handleResponsesStreamingResponse(w, mock.Response)
+		p.handleResponsesStreamingResponse(w, r, response, mock.StreamError, mock.Delay)
 	} else {
-		p.handleNonStreamingResponse(w, mock.Response)
+		p.handleNonStreamingResponse(w, response)
 	}
+}
+
+func summarizeResponsesRequest(rawRequest map[string]any) string {
+	stream, _ := rawRequest["stream"].(bool)
+	summary := fmt.Sprintf("model %q, stream %t", rawRequest["model"], stream)
+	switch input := rawRequest["input"].(type) {
+	case string:
+		summary += ", input " + quote(input)
+	case []any:
+		summary += fmt.Sprintf(", %d input items", len(input))
+		if len(input) > 0 {
+			last, _ := json.Marshal(input[len(input)-1])
+			summary += ", last item " + quote(string(last))
+		}
+	}
+	return summary
 }
 
 // patchResponseInputType adds "type": "message" to input items that are missing it
@@ -109,14 +127,39 @@ func patchResponseInputType(rawMap map[string]interface{}) {
 	}
 }
 
-// findMatchingResponseMock finds the first mock that matches the Responses API request
-func (p *OpenAIResponseProvider) findMatchingResponseMock(request responses.ResponseNewParams, headers http.Header) *OpenAIResponseMock {
-	for _, mock := range p.mocks {
-		if p.responseRequestsMatch(mock.Match, request) && headersMatch(mock.Match.Headers, headers) {
-			return &mock
+// findMatchingResponseMock returns the first mock that matches the request
+// or, when none does, the evaluation of the one that came closest.
+func (p *OpenAIResponseProvider) findMatchingResponseMock(request responses.ResponseNewParams, rawRequest map[string]any, r *http.Request) (*OpenAIResponseMock, *mockEvaluation) {
+	callIDs := trailingFunctionCallOutputIDs(rawRequest)
+	tools, _ := rawRequest["tools"].([]any)
+	evaluations := make([]mockEvaluation, len(p.mocks))
+	for i, mock := range p.mocks {
+		var checks []matchCheck
+		if mock.Match.MatchType != "" || mock.Match.Input.OfString.Valid() || len(mock.Match.Input.OfInputItemList) > 0 {
+			checks = append(checks, matchCheck{name: "input", ok: p.responseRequestsMatch(mock.Match, request)})
+		}
+		checks = append(checks, headerChecks(mock.Match.Headers, r.Header)...)
+		checks = append(checks, mock.Match.checks(r, callIDs, len(tools) > 0)...)
+		evaluations[i] = mockEvaluation{name: mock.Name, checks: checks}
+	}
+	return pickMock(p.mocks, evaluations)
+}
+
+// trailingFunctionCallOutputIDs returns the call ids of the function call
+// outputs that end the input list, which are the calls the request answers.
+func trailingFunctionCallOutputIDs(rawRequest map[string]any) []string {
+	input, _ := rawRequest["input"].([]any)
+	var ids []string
+	for i := len(input) - 1; i >= 0; i-- {
+		item, _ := input[i].(map[string]any)
+		if item["type"] != "function_call_output" {
+			break
+		}
+		if callID, ok := item["call_id"].(string); ok {
+			ids = append(ids, callID)
 		}
 	}
-	return nil
+	return ids
 }
 
 // responseRequestsMatch checks if two Responses API requests are equivalent
@@ -176,42 +219,42 @@ func (p *OpenAIResponseProvider) responseRequestsMatch(expected OpenAIResponseRe
 }
 
 // handleNonStreamingResponse sends a JSON response
-func (p *OpenAIResponseProvider) handleNonStreamingResponse(w http.ResponseWriter, response any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to encode response: %v", err), http.StatusInternalServerError)
-	}
+func (p *OpenAIResponseProvider) handleNonStreamingResponse(w http.ResponseWriter, response responses.Response) {
+	writeJSONResponse(w, writeOpenAIError, response, responsesOptionalStrings...)
 }
 
-// handleResponsesStreamingResponse sends a streaming SSE response for Responses API
-func (p *OpenAIResponseProvider) handleResponsesStreamingResponse(w http.ResponseWriter, response responses.Response) {
-	events, err := buildResponseStream(response)
+// handleResponsesStreamingResponse sends a streaming SSE response for
+// Responses API. A stream error ends the stream with an error event before
+// response.completed.
+func (p *OpenAIResponseProvider) handleResponsesStreamingResponse(w http.ResponseWriter, r *http.Request, response responses.Response, streamError *StreamError, delay *Delay) {
+	built, err := buildResponseStream(response)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Invalid streaming response fixture: %v", err), http.StatusInternalServerError)
+		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("Invalid streaming response fixture: %v", err)))
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "Streaming not supported by server", http.StatusInternalServerError)
-		return
+	events := make([]sseEvent, 0, len(built)+1)
+	for _, event := range built {
+		events = append(events, sseEvent{name: event.eventType, data: event.data})
 	}
+	events = append(events, sseEvent{data: []byte("[DONE]")})
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-
-	for _, event := range events {
-		fmt.Fprintf(w, "event: %s\n", event.eventType)
-		fmt.Fprintf(w, "data: %s\n\n", event.data)
-		flusher.Flush()
+	var failure *sseFailure
+	if streamError != nil {
+		resolved, err := resolveStreamError(*streamError, ErrorKindServerError, resolveOpenAIError)
+		if err != nil {
+			writeOpenAIError(w, openAIInternalError(fmt.Sprintf("mockllm: invalid stream error in mock: %v", err)))
+			return
+		}
+		// The last two events are response.completed and [DONE].
+		after := max(0, min(streamError.AfterChunks, len(events)-2))
+		data, _ := json.Marshal(map[string]any{
+			"type": "error", "sequence_number": after,
+			"code": nullIfEmpty(resolved.code), "message": resolved.text, "param": nullIfEmpty(resolved.param),
+		})
+		failure = &sseFailure{afterEvents: after, event: &sseEvent{name: "error", data: data}}
 	}
-
-	fmt.Fprint(w, "data: [DONE]\n\n")
-	flusher.Flush()
+	writeSSE(w, r, events, failure, delay.betweenChunks())
 }
 
 // streamEvent separates semantic event construction from SSE framing.
@@ -278,9 +321,14 @@ func buildResponseStream(response responses.Response) ([]streamEvent, error) {
 		return nil, fmt.Errorf("response id is required")
 	}
 
-	inProgress := response
-	inProgress.Status = responses.ResponseStatusInProgress
-	inProgress.Output = []responses.ResponseOutputItemUnion{}
+	inProgress, err := toJSONObject(response)
+	if err != nil {
+		return nil, fmt.Errorf("marshal response snapshot: %w", err)
+	}
+	inProgress["status"] = string(responses.ResponseStatusInProgress)
+	inProgress["output"] = []any{}
+	// Usage is only known once the response completes.
+	inProgress["usage"] = nil
 
 	completed := response
 	completed.Status = responses.ResponseStatusCompleted
@@ -297,11 +345,10 @@ func buildResponseStream(response responses.Response) ([]streamEvent, error) {
 		return nil
 	}
 
-	if err := add("response.created", responses.ResponseCreatedEvent{SequenceNumber: sequence, Response: inProgress}); err != nil {
-		return nil, err
-	}
-	if err := add("response.in_progress", responses.ResponseInProgressEvent{SequenceNumber: sequence, Response: inProgress}); err != nil {
-		return nil, err
+	for _, eventType := range []string{"response.created", "response.in_progress"} {
+		if err := add(eventType, map[string]any{"type": eventType, "sequence_number": sequence, "response": inProgress}); err != nil {
+			return nil, err
+		}
 	}
 
 	for outputIndex, outputItem := range response.Output {
@@ -328,8 +375,10 @@ func buildResponseStream(response responses.Response) ([]streamEvent, error) {
 				if err := add("response.content_part.added", contentPartStreamPayload{Type: "response.content_part.added", SequenceNumber: sequence, ItemID: message.ID, OutputIndex: int64(outputIndex), ContentIndex: int64(contentIndex), Part: addedPart}); err != nil {
 					return nil, err
 				}
-				if err := add("response.output_text.delta", responses.ResponseTextDeltaEvent{SequenceNumber: sequence, ItemID: message.ID, OutputIndex: int64(outputIndex), ContentIndex: int64(contentIndex), Delta: content.Text, Logprobs: []responses.ResponseTextDeltaEventLogprob{}}); err != nil {
-					return nil, err
+				for _, fragment := range textDeltaFragments(content.Text) {
+					if err := add("response.output_text.delta", responses.ResponseTextDeltaEvent{SequenceNumber: sequence, ItemID: message.ID, OutputIndex: int64(outputIndex), ContentIndex: int64(contentIndex), Delta: fragment, Logprobs: []responses.ResponseTextDeltaEventLogprob{}}); err != nil {
+						return nil, err
+					}
 				}
 				if err := add("response.output_text.done", responses.ResponseTextDoneEvent{SequenceNumber: sequence, ItemID: message.ID, OutputIndex: int64(outputIndex), ContentIndex: int64(contentIndex), Text: content.Text, Logprobs: []responses.ResponseTextDoneEventLogprob{}}); err != nil {
 					return nil, err
@@ -367,8 +416,10 @@ func buildResponseStream(response responses.Response) ([]streamEvent, error) {
 			if err := add("response.output_item.added", outputItemStreamPayload{Type: "response.output_item.added", SequenceNumber: sequence, OutputIndex: int64(outputIndex), Item: addedItem}); err != nil {
 				return nil, err
 			}
-			if err := add("response.function_call_arguments.delta", responses.ResponseFunctionCallArgumentsDeltaEvent{SequenceNumber: sequence, ItemID: functionCall.ID, OutputIndex: int64(outputIndex), Delta: functionCall.Arguments}); err != nil {
-				return nil, err
+			for _, fragment := range splitRunes(functionCall.Arguments, argumentFragmentRunes) {
+				if err := add("response.function_call_arguments.delta", responses.ResponseFunctionCallArgumentsDeltaEvent{SequenceNumber: sequence, ItemID: functionCall.ID, OutputIndex: int64(outputIndex), Delta: fragment}); err != nil {
+					return nil, err
+				}
 			}
 			if err := add("response.function_call_arguments.done", functionCallArgumentsDoneStreamPayload{Type: "response.function_call_arguments.done", SequenceNumber: sequence, ItemID: functionCall.ID, OutputIndex: int64(outputIndex), Arguments: functionCall.Arguments, Name: functionCall.Name}); err != nil {
 				return nil, err
@@ -403,4 +454,13 @@ func buildResponseStream(response responses.Response) ([]streamEvent, error) {
 		return nil, err
 	}
 	return events, nil
+}
+
+// textDeltaFragments splits output text on word boundaries. Empty text still
+// gets one empty delta so that every content part has a delta event.
+func textDeltaFragments(text string) []string {
+	if fragments := splitWords(text); len(fragments) > 0 {
+		return fragments
+	}
+	return []string{""}
 }

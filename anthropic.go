@@ -23,14 +23,13 @@ func NewAnthropicProvider(mocks []AnthropicMock) *AnthropicProvider {
 
 // Handle processes an Anthropic messages request
 func (p *AnthropicProvider) Handle(w http.ResponseWriter, r *http.Request) {
-	// Check for required headers
 	if r.Header.Get("x-api-key") == "" {
-		http.Error(w, "Missing x-api-key header", http.StatusUnauthorized)
+		writeAnthropicError(w, resolvedError{status: http.StatusUnauthorized, errType: "authentication_error", text: "x-api-key header is required"})
 		return
 	}
 
 	if r.Header.Get("anthropic-version") == "" {
-		http.Error(w, "Missing anthropic-version header", http.StatusBadRequest)
+		writeAnthropicError(w, anthropicInvalidRequest("anthropic-version: header is required"))
 		return
 	}
 
@@ -39,49 +38,67 @@ func (p *AnthropicProvider) Handle(w http.ResponseWriter, r *http.Request) {
 	// SDK decodes it.
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to read body: %v", err), http.StatusBadRequest)
+		writeAnthropicError(w, anthropicInvalidRequest(fmt.Sprintf("failed to read body: %v", err)))
 		return
 	}
 
 	var rawMap map[string]any
 	if err := json.Unmarshal(bodyBytes, &rawMap); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeAnthropicError(w, anthropicInvalidRequest(fmt.Sprintf("invalid JSON body: %v", err)))
 		return
 	}
 
 	normalizedBody, err := normalizeAnthropicShorthand(bodyBytes)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeAnthropicError(w, anthropicInvalidRequest(fmt.Sprintf("invalid JSON body: %v", err)))
 		return
 	}
 
 	// Parse the normalized request into the SDK type.
 	var requestBody anthropic.MessageNewParams
 	if err := json.Unmarshal(normalizedBody, &requestBody); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeAnthropicError(w, anthropicInvalidRequest(fmt.Sprintf("invalid request body: %v", err)))
 		return
 	}
 
-	// Find a matching mock
-	mock := p.findMatchingMock(requestBody, r.Header)
+	mock, closest := p.findMatchingMock(requestBody, r)
 	if mock == nil {
-		requestBodyBytes, err := json.MarshalIndent(requestBody, "", "  ")
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to encode request body: %v", err),
-				http.StatusInternalServerError)
-			return
-		}
-
-		http.Error(w, fmt.Sprintf("No matching mock found. Request: %s",
-			string(requestBodyBytes)), http.StatusNotFound)
+		writeAnthropicError(w, resolvedError{
+			status: http.StatusNotFound, errType: "not_found_error",
+			text: noMatchMessage("Anthropic Messages", r, summarizeAnthropicRequest(requestBody, rawMap), len(p.mocks), closest),
+		})
 		return
 	}
 
-	if stream, _ := rawMap["stream"].(bool); stream {
-		p.handleStreamingResponse(w, mock.Response)
-	} else {
-		p.handleNonStreamingResponse(w, mock.Response)
+	if !beginMockResponse(w, r, mock.Name, mock.Delay, mock.Error, writeAnthropicMockError) {
+		return
 	}
+
+	response := fillAnthropicMessage(mock.Response, requestBody.Model)
+	if stream, _ := rawMap["stream"].(bool); stream {
+		p.handleStreamingResponse(w, r, response, mock.StreamError, mock.Delay)
+	} else {
+		p.handleNonStreamingResponse(w, response)
+	}
+}
+
+func summarizeAnthropicRequest(request anthropic.MessageNewParams, rawRequest map[string]any) string {
+	stream, _ := rawRequest["stream"].(bool)
+	summary := fmt.Sprintf("model %q, stream %t, %d messages", request.Model, stream, len(request.Messages))
+	if len(request.Messages) == 0 {
+		return summary
+	}
+	last := request.Messages[len(request.Messages)-1]
+	summary += fmt.Sprintf(", last message role %q", last.Role)
+	for _, part := range last.Content {
+		switch {
+		case part.OfText != nil:
+			return summary + " and text " + quote(part.OfText.Text)
+		case part.OfToolResult != nil:
+			return summary + fmt.Sprintf(" with tool_result for tool_use_id %q", part.OfToolResult.ToolUseID)
+		}
+	}
+	return summary
 }
 
 // normalizeAnthropicShorthand converts the string form of tool_result.content
@@ -114,14 +131,42 @@ func normalizeAnthropicShorthand(body []byte) ([]byte, error) {
 	return json.Marshal(request)
 }
 
-// findMatchingMock finds the first mock that matches the request
-func (p *AnthropicProvider) findMatchingMock(request anthropic.MessageNewParams, headers http.Header) *AnthropicMock {
-	for _, mock := range p.mocks {
-		if p.requestsMatch(mock.Match, request) && headersMatch(mock.Match.Headers, headers) {
-			return &mock
+// findMatchingMock returns the first mock that matches the request or, when
+// none does, the evaluation of the one that came closest.
+func (p *AnthropicProvider) findMatchingMock(request anthropic.MessageNewParams, r *http.Request) (*AnthropicMock, *mockEvaluation) {
+	toolUseIDs := anthropicToolResultIDs(request)
+	evaluations := make([]mockEvaluation, len(p.mocks))
+	for i, mock := range p.mocks {
+		var checks []matchCheck
+		if mock.Match.MatchType != "" || mock.Match.Message.Role != "" || len(mock.Match.Message.Content) > 0 {
+			checks = append(checks, matchCheck{name: "message", ok: p.messageMatches(mock.Match, request)})
+		}
+		if len(mock.Match.SystemContains) > 0 {
+			checks = append(checks, matchCheck{name: "system_contains", ok: anthropicSystemContains(mock.Match.SystemContains, request)})
+		}
+		if len(mock.Match.ToolNames) > 0 {
+			checks = append(checks, matchCheck{name: "tool_names", ok: anthropicHasToolNames(mock.Match.ToolNames, request)})
+		}
+		checks = append(checks, headerChecks(mock.Match.Headers, r.Header)...)
+		checks = append(checks, mock.Match.checks(r, toolUseIDs, len(request.Tools) > 0)...)
+		evaluations[i] = mockEvaluation{name: mock.Name, checks: checks}
+	}
+	return pickMock(p.mocks, evaluations)
+}
+
+// anthropicToolResultIDs returns the tool_use ids that the last message
+// answers with tool_result blocks.
+func anthropicToolResultIDs(request anthropic.MessageNewParams) []string {
+	if len(request.Messages) == 0 {
+		return nil
+	}
+	var ids []string
+	for _, part := range request.Messages[len(request.Messages)-1].Content {
+		if part.OfToolResult != nil {
+			ids = append(ids, part.OfToolResult.ToolUseID)
 		}
 	}
-	return nil
+	return ids
 }
 
 // requestsMatch checks if two requests are equivalent.
@@ -130,12 +175,11 @@ func (p *AnthropicProvider) findMatchingMock(request anthropic.MessageNewParams,
 // in the expected message. Text blocks match by substring; tool_result blocks match
 // only by tool_use_id.
 func (p *AnthropicProvider) requestsMatch(expected AnthropicRequestMatch, actual anthropic.MessageNewParams) bool {
-	if !anthropicRequestFieldsMatch(expected, actual) {
-		return false
-	}
+	return anthropicRequestFieldsMatch(expected, actual) && p.messageMatches(expected, actual)
+}
 
-	// Simple deep equal comparison for now
-	// In the future, we could add more sophisticated matching
+// messageMatches compares the last message of the request with the mock's message.
+func (p *AnthropicProvider) messageMatches(expected AnthropicRequestMatch, actual anthropic.MessageNewParams) bool {
 	switch expected.MatchType {
 	case MatchTypeExact:
 		// get Last message from actual
@@ -192,7 +236,11 @@ func (p *AnthropicProvider) requestsMatch(expected AnthropicRequestMatch, actual
 // anthropicRequestFieldsMatch checks optional constraints outside the messages
 // array. Every configured system substring and tool name must be present.
 func anthropicRequestFieldsMatch(expected AnthropicRequestMatch, actual anthropic.MessageNewParams) bool {
-	for _, expectedText := range expected.SystemContains {
+	return anthropicSystemContains(expected.SystemContains, actual) && anthropicHasToolNames(expected.ToolNames, actual)
+}
+
+func anthropicSystemContains(expected []string, actual anthropic.MessageNewParams) bool {
+	for _, expectedText := range expected {
 		found := false
 		for _, block := range actual.System {
 			if strings.Contains(block.Text, expectedText) {
@@ -204,8 +252,11 @@ func anthropicRequestFieldsMatch(expected AnthropicRequestMatch, actual anthropi
 			return false
 		}
 	}
+	return true
+}
 
-	for _, expectedName := range expected.ToolNames {
+func anthropicHasToolNames(expected []string, actual anthropic.MessageNewParams) bool {
+	for _, expectedName := range expected {
 		found := false
 		for _, tool := range actual.Tools {
 			name := tool.GetName()
@@ -218,97 +269,34 @@ func anthropicRequestFieldsMatch(expected AnthropicRequestMatch, actual anthropi
 			return false
 		}
 	}
-
 	return true
 }
 
 // handleNonStreamingResponse sends a JSON response
-func (p *AnthropicProvider) handleNonStreamingResponse(w http.ResponseWriter, response any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to encode response: %v", err), http.StatusInternalServerError)
-	}
+func (p *AnthropicProvider) handleNonStreamingResponse(w http.ResponseWriter, response anthropic.Message) {
+	writeJSONResponse(w, writeAnthropicError, response, anthropicOptionalStrings...)
 }
 
-// handleStreamingResponse converts a configured Message into Anthropic Messages
-// API server-sent events.
-func (p *AnthropicProvider) handleStreamingResponse(w http.ResponseWriter, response anthropic.Message) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "Streaming not supported by server", http.StatusInternalServerError)
+// handleStreamingResponse streams the configured Message as Messages API
+// events. A stream error ends the stream with an error event, as the API does.
+func (p *AnthropicProvider) handleStreamingResponse(w http.ResponseWriter, r *http.Request, response anthropic.Message, streamError *StreamError, delay *Delay) {
+	events, err := buildAnthropicStream(response)
+	if err != nil {
+		writeAnthropicError(w, anthropicInternalError(fmt.Sprintf("mockllm: invalid streaming response in mock: %v", err)))
 		return
 	}
-
-	sendEvent := func(event string, data any) {
-		encoded, err := json.Marshal(data)
+	var failure *sseFailure
+	if streamError != nil {
+		resolved, err := resolveStreamError(*streamError, ErrorKindOverloaded, resolveAnthropicError)
 		if err != nil {
+			writeAnthropicError(w, anthropicInternalError(fmt.Sprintf("mockllm: invalid stream error in mock: %v", err)))
 			return
 		}
-		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, encoded)
-		flusher.Flush()
-	}
-
-	startMessage := map[string]any{
-		"id":            response.ID,
-		"type":          "message",
-		"role":          "assistant",
-		"model":         response.Model,
-		"content":       []any{},
-		"stop_reason":   nil,
-		"stop_sequence": nil,
-		"usage": map[string]any{
-			"input_tokens":  response.Usage.InputTokens,
-			"output_tokens": int64(0),
-		},
-	}
-	sendEvent("message_start", map[string]any{"type": "message_start", "message": startMessage})
-
-	for index, block := range response.Content {
-		switch block.Type {
-		case "text":
-			sendEvent("content_block_start", map[string]any{
-				"type": "content_block_start", "index": index,
-				"content_block": map[string]any{"type": "text", "text": ""},
-			})
-			sendEvent("content_block_delta", map[string]any{
-				"type": "content_block_delta", "index": index,
-				"delta": map[string]any{"type": "text_delta", "text": block.Text},
-			})
-		case "tool_use":
-			sendEvent("content_block_start", map[string]any{
-				"type": "content_block_start", "index": index,
-				"content_block": map[string]any{
-					"type": "tool_use", "id": block.ID, "name": block.Name,
-					"input": map[string]any{},
-				},
-			})
-			sendEvent("content_block_delta", map[string]any{
-				"type": "content_block_delta", "index": index,
-				"delta": map[string]any{
-					"type": "input_json_delta", "partial_json": string(block.Input),
-				},
-			})
-		default:
-			continue
-		}
-		sendEvent("content_block_stop", map[string]any{
-			"type": "content_block_stop", "index": index,
+		data, _ := json.Marshal(map[string]any{
+			"type":  "error",
+			"error": map[string]any{"type": resolved.errType, "message": resolved.text},
 		})
+		failure = &sseFailure{afterEvents: streamError.AfterChunks, event: &sseEvent{name: "error", data: data}}
 	}
-
-	sendEvent("message_delta", map[string]any{
-		"type": "message_delta",
-		"delta": map[string]any{
-			"stop_reason": response.StopReason, "stop_sequence": response.StopSequence,
-		},
-		"usage": map[string]any{"output_tokens": response.Usage.OutputTokens},
-	})
-	sendEvent("message_stop", map[string]any{"type": "message_stop"})
+	writeSSE(w, r, events, failure, delay.betweenChunks())
 }

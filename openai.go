@@ -29,7 +29,7 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 	// This is due to a limitation on the ChatCompletionNewParams type in the SDK
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to read body: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("Failed to read body: %v", err)))
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
@@ -37,57 +37,85 @@ func (p *OpenAIProvider) Handle(w http.ResponseWriter, r *http.Request) {
 	// Check for stream: true in raw JSON
 	var rawMap map[string]interface{}
 	if err := json.Unmarshal(bodyBytes, &rawMap); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("We could not parse the JSON body of your request: %v", err)))
 		return
 	}
 
 	// Parse the incoming request into SDK type
 	var requestBody openai.ChatCompletionNewParams
 	if err := json.NewDecoder(bytes.NewBuffer(bodyBytes)).Decode(&requestBody); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		writeOpenAIError(w, openAIInvalidRequest(fmt.Sprintf("We could not parse the JSON body of your request: %v", err)))
 		return
 	}
 
-	// Find a matching mock
-	mock := p.findMatchingMock(requestBody, r.Header)
+	mock, closest := p.findMatchingMock(requestBody, r)
 	if mock == nil {
-		requestBodyBytes, err := json.MarshalIndent(requestBody, "", "  ")
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to encode request body: %v", err),
-				http.StatusInternalServerError)
-			return
-		}
-
-		http.Error(w, fmt.Sprintf("No matching mock found. Request: %s",
-			string(requestBodyBytes)), http.StatusNotFound)
+		writeOpenAIError(w, resolvedError{
+			status: http.StatusNotFound, errType: "invalid_request_error", code: "mock_not_found",
+			text: noMatchMessage("OpenAI Chat Completions", r, summarizeChatRequest(requestBody, rawMap), len(p.mocks), closest),
+		})
 		return
 	}
 
-	// Return the response
-	isStream := false
-	if streamVal, ok := rawMap["stream"].(bool); ok {
-		isStream = streamVal
+	if !beginMockResponse(w, r, mock.Name, mock.Delay, mock.Error, writeOpenAIMockError) {
+		return
 	}
 
+	response := fillChatCompletion(mock.Response, requestBody.Model)
+	isStream, _ := rawMap["stream"].(bool)
 	if isStream {
-		includeUsage := false
-		if opts, ok := rawMap["stream_options"].(map[string]interface{}); ok {
-			includeUsage, _ = opts["include_usage"].(bool)
-		}
-		p.handleStreamingResponse(w, mock.Response, includeUsage)
+		p.handleStreamingResponse(w, r, response, streamIncludesUsage(rawMap), mock.StreamError, mock.Delay)
 	} else {
-		p.handleNonStreamingResponse(w, mock.Response)
+		p.handleNonStreamingResponse(w, response)
 	}
 }
 
-// findMatchingMock finds the first mock that matches the request
-func (p *OpenAIProvider) findMatchingMock(request openai.ChatCompletionNewParams, headers http.Header) *OpenAIMock {
-	for _, mock := range p.mocks {
-		if p.requestsMatch(mock.Match, request) && headersMatch(mock.Match.Headers, headers) {
-			return &mock
+// findMatchingMock returns the first mock that matches the request or, when
+// none does, the evaluation of the one that came closest.
+func (p *OpenAIProvider) findMatchingMock(request openai.ChatCompletionNewParams, r *http.Request) (*OpenAIMock, *mockEvaluation) {
+	toolCallIDs := trailingChatToolCallIDs(request)
+	evaluations := make([]mockEvaluation, len(p.mocks))
+	for i, mock := range p.mocks {
+		var checks []matchCheck
+		if mock.Match.MatchType != "" || mock.Match.Message.GetRole() != nil {
+			checks = append(checks, matchCheck{name: "message", ok: p.requestsMatch(mock.Match, request)})
 		}
+		checks = append(checks, headerChecks(mock.Match.Headers, r.Header)...)
+		checks = append(checks, mock.Match.checks(r, toolCallIDs, len(request.Tools) > 0)...)
+		evaluations[i] = mockEvaluation{name: mock.Name, checks: checks}
 	}
-	return nil
+	return pickMock(p.mocks, evaluations)
+}
+
+// trailingChatToolCallIDs returns the ids of the tool results that end the
+// conversation, which are the calls the request answers.
+func trailingChatToolCallIDs(request openai.ChatCompletionNewParams) []string {
+	var ids []string
+	for i := len(request.Messages) - 1; i >= 0 && request.Messages[i].OfTool != nil; i-- {
+		ids = append(ids, request.Messages[i].OfTool.ToolCallID)
+	}
+	return ids
+}
+
+func summarizeChatRequest(request openai.ChatCompletionNewParams, rawRequest map[string]any) string {
+	stream, _ := rawRequest["stream"].(bool)
+	summary := fmt.Sprintf("model %q, stream %t, %d messages", request.Model, stream, len(request.Messages))
+	if len(request.Messages) == 0 {
+		return summary
+	}
+	last := request.Messages[len(request.Messages)-1]
+	role := "unknown"
+	if r := last.GetRole(); r != nil {
+		role = *r
+	}
+	summary += fmt.Sprintf(", last message role %q", role)
+	if last.OfTool != nil {
+		summary += fmt.Sprintf(" with tool_call_id %q", last.OfTool.ToolCallID)
+	}
+	if text, ok := last.GetContent().AsAny().(*string); ok && text != nil {
+		summary += " and content " + quote(*text)
+	}
+	return summary
 }
 
 // requestsMatch checks if two requests are equivalent
@@ -135,134 +163,27 @@ func (p *OpenAIProvider) requestsMatch(expected OpenAIRequestMatch, actual opena
 }
 
 // handleNonStreamingResponse sends a JSON response
-func (p *OpenAIProvider) handleNonStreamingResponse(w http.ResponseWriter, response any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to encode response: %v", err), http.StatusInternalServerError)
-	}
+func (p *OpenAIProvider) handleNonStreamingResponse(w http.ResponseWriter, response openai.ChatCompletion) {
+	writeJSONResponse(w, writeOpenAIError, response, chatOptionalStrings...)
 }
 
-// handleStreamingResponse sends a streaming SSE response
-func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, response openai.ChatCompletion, includeUsage bool) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "Streaming not supported by server", http.StatusInternalServerError)
+// handleStreamingResponse streams the configured response as Chat Completions
+// chunks. A stream error cuts the connection, as a dropped OpenAI stream does.
+func (p *OpenAIProvider) handleStreamingResponse(w http.ResponseWriter, r *http.Request, response openai.ChatCompletion, includeUsage bool, streamError *StreamError, delay *Delay) {
+	events, err := buildChatCompletionStream(response, includeUsage)
+	if err != nil {
+		writeOpenAIError(w, openAIInternalError(fmt.Sprintf("mockllm: invalid streaming response in mock: %v", err)))
 		return
 	}
-
-	// Helper to send a chunk
-	sendChunk := func(chunk openai.ChatCompletionChunk) {
-		jsonBytes, err := json.Marshal(chunk)
-		if err != nil {
-			fmt.Printf("Failed to encode chunk: %v\n", err)
-			return
-		}
-		fmt.Fprintf(w, "data: %s\n\n", jsonBytes)
-		flusher.Flush()
+	var failure *sseFailure
+	if streamError != nil {
+		failure = &sseFailure{afterEvents: streamError.AfterChunks}
 	}
+	writeSSE(w, r, events, failure, delay.betweenChunks())
+}
 
-	// 1. Initial chunk with role
-	chunk1 := openai.ChatCompletionChunk{
-		ID:      response.ID,
-		Object:  "chat.completion.chunk",
-		Created: response.Created,
-		Model:   response.Model,
-		Choices: []openai.ChatCompletionChunkChoice{
-			{
-				Index: 0,
-				Delta: openai.ChatCompletionChunkChoiceDelta{
-					Role: string(response.Choices[0].Message.Role),
-				},
-			},
-		},
-	}
-	sendChunk(chunk1)
-
-	// 2. Content chunk
-	chunk2 := openai.ChatCompletionChunk{
-		ID:      response.ID,
-		Object:  "chat.completion.chunk",
-		Created: response.Created,
-		Model:   response.Model,
-		Choices: []openai.ChatCompletionChunkChoice{
-			{
-				Index: 0,
-				Delta: openai.ChatCompletionChunkChoiceDelta{
-					Content: response.Choices[0].Message.Content,
-				},
-			},
-		},
-	}
-	sendChunk(chunk2)
-
-	// 2.5 ToolCalls chunk
-	if len(response.Choices[0].Message.ToolCalls) > 0 {
-		var toolCallDeltas []openai.ChatCompletionChunkChoiceDeltaToolCall
-		for i, tc := range response.Choices[0].Message.ToolCalls {
-			toolCallDeltas = append(toolCallDeltas, openai.ChatCompletionChunkChoiceDeltaToolCall{
-				Index: int64(i),
-				ID:    tc.ID,
-				Type:  tc.Type,
-				Function: openai.ChatCompletionChunkChoiceDeltaToolCallFunction{
-					Name:      tc.Function.Name,
-					Arguments: tc.Function.Arguments,
-				},
-			})
-		}
-
-		chunkTool := openai.ChatCompletionChunk{
-			ID:      response.ID,
-			Object:  "chat.completion.chunk",
-			Created: response.Created,
-			Model:   response.Model,
-			Choices: []openai.ChatCompletionChunkChoice{
-				{
-					Index: 0,
-					Delta: openai.ChatCompletionChunkChoiceDelta{
-						ToolCalls: toolCallDeltas,
-					},
-				},
-			},
-		}
-		sendChunk(chunkTool)
-	}
-
-	// 3. Finish reason chunk
-	chunk3 := openai.ChatCompletionChunk{
-		ID:      response.ID,
-		Object:  "chat.completion.chunk",
-		Created: response.Created,
-		Model:   response.Model,
-		Choices: []openai.ChatCompletionChunkChoice{
-			{
-				Index:        0,
-				Delta:        openai.ChatCompletionChunkChoiceDelta{},
-				FinishReason: response.Choices[0].FinishReason,
-			},
-		},
-	}
-	sendChunk(chunk3)
-
-	// 3.5 Usage chunk
-	if includeUsage {
-		sendChunk(openai.ChatCompletionChunk{
-			ID:      response.ID,
-			Object:  "chat.completion.chunk",
-			Created: response.Created,
-			Model:   response.Model,
-			Choices: []openai.ChatCompletionChunkChoice{},
-			Usage:   response.Usage,
-		})
-	}
-
-	// 4. DONE
-	fmt.Fprint(w, "data: [DONE]\n\n")
-	flusher.Flush()
+func streamIncludesUsage(rawRequest map[string]any) bool {
+	options, _ := rawRequest["stream_options"].(map[string]any)
+	includeUsage, _ := options["include_usage"].(bool)
+	return includeUsage
 }

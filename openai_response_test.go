@@ -62,6 +62,8 @@ func TestBuildResponseStreamAssistantLifecycle(t *testing.T) {
 		"response.output_item.added",
 		"response.content_part.added",
 		"response.output_text.delta",
+		"response.output_text.delta",
+		"response.output_text.delta",
 		"response.output_text.done",
 		"response.content_part.done",
 		"response.output_item.done",
@@ -73,6 +75,8 @@ func TestBuildResponseStreamAssistantLifecycle(t *testing.T) {
 		snapshot := decoded[i]["response"].(map[string]any)
 		assert.Equal(t, "in_progress", snapshot["status"])
 		assert.Empty(t, snapshot["output"])
+		assert.Contains(t, snapshot, "usage")
+		assert.Nil(t, snapshot["usage"], "usage is unknown until the response completes")
 	}
 
 	added := decoded[2]["item"].(map[string]any)
@@ -80,20 +84,20 @@ func TestBuildResponseStreamAssistantLifecycle(t *testing.T) {
 	assert.Equal(t, "in_progress", added["status"])
 	assert.Empty(t, added["content"])
 
-	for _, i := range []int{3, 4, 5, 6} {
+	for _, i := range []int{3, 4, 5, 6, 7, 8} {
 		assert.Equal(t, "msg_1", decoded[i]["item_id"])
 		assert.Equal(t, float64(0), decoded[i]["output_index"])
 		assert.Equal(t, float64(0), decoded[i]["content_index"])
 	}
-	assert.Equal(t, "Hello, 世界 👋", decoded[4]["delta"])
-	assert.Equal(t, "Hello, 世界 👋", decoded[5]["text"])
+	assert.Equal(t, []any{"Hello,", " 世界", " 👋"}, []any{decoded[4]["delta"], decoded[5]["delta"], decoded[6]["delta"]})
+	assert.Equal(t, "Hello, 世界 👋", decoded[7]["text"])
 
-	done := decoded[7]["item"].(map[string]any)
+	done := decoded[9]["item"].(map[string]any)
 	assert.Equal(t, "completed", done["status"])
 	require.Len(t, done["content"], 1)
 	assert.Equal(t, "Hello, 世界 👋", done["content"].([]any)[0].(map[string]any)["text"])
 
-	completed := decoded[8]["response"].(map[string]any)
+	completed := decoded[10]["response"].(map[string]any)
 	assert.Equal(t, "completed", completed["status"])
 	assert.Len(t, completed["output"], 1)
 	var originalWire map[string]any
@@ -114,6 +118,7 @@ func TestBuildResponseStreamFunctionCallLifecycle(t *testing.T) {
 		"response.in_progress",
 		"response.output_item.added",
 		"response.function_call_arguments.delta",
+		"response.function_call_arguments.delta",
 		"response.function_call_arguments.done",
 		"response.output_item.done",
 		"response.completed",
@@ -125,15 +130,17 @@ func TestBuildResponseStreamFunctionCallLifecycle(t *testing.T) {
 	assert.Equal(t, "", added["arguments"])
 	assert.Equal(t, "calculate", added["name"])
 	assert.Equal(t, "mcp__tools", added["namespace"])
-	assert.Equal(t, "fc_1", decoded[3]["item_id"])
-	assert.Equal(t, float64(0), decoded[3]["output_index"])
-	assert.Equal(t, `{"n":2}`, decoded[3]["delta"])
-	assert.NotContains(t, decoded[3], "arguments")
-	assert.Equal(t, `{"n":2}`, decoded[4]["arguments"])
-	assert.Equal(t, "calculate", decoded[4]["name"])
-	assert.Equal(t, "fc_1", decoded[4]["item_id"])
-	assert.Equal(t, float64(0), decoded[4]["output_index"])
-	done := decoded[5]["item"].(map[string]any)
+	for _, i := range []int{3, 4} {
+		assert.Equal(t, "fc_1", decoded[i]["item_id"])
+		assert.Equal(t, float64(0), decoded[i]["output_index"])
+		assert.NotContains(t, decoded[i], "arguments")
+	}
+	assert.Equal(t, `{"n":2}`, decoded[3]["delta"].(string)+decoded[4]["delta"].(string))
+	assert.Equal(t, `{"n":2}`, decoded[5]["arguments"])
+	assert.Equal(t, "calculate", decoded[5]["name"])
+	assert.Equal(t, "fc_1", decoded[5]["item_id"])
+	assert.Equal(t, float64(0), decoded[5]["output_index"])
+	done := decoded[6]["item"].(map[string]any)
 	assert.Equal(t, "completed", done["status"])
 	assert.Equal(t, "calculate", done["name"])
 	assert.Equal(t, "mcp__tools", done["namespace"])
@@ -229,7 +236,7 @@ func TestStreamingHandlerSSEFramingAndValidation(t *testing.T) {
 	valid := responseFixture(t, `[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}]`)
 	recorder := httptest.NewRecorder()
 	provider := NewOpenAIResponseProvider(nil)
-	provider.handleResponsesStreamingResponse(recorder, valid)
+	provider.handleResponsesStreamingResponse(recorder, httptest.NewRequest(http.MethodPost, "/v1/responses", nil), valid, nil, nil)
 
 	result := recorder.Result()
 	assert.Equal(t, http.StatusOK, result.StatusCode)
@@ -240,7 +247,7 @@ func TestStreamingHandlerSSEFramingAndValidation(t *testing.T) {
 
 	malformed := responseFixture(t, `[{"type":"message","status":"completed","role":"assistant","content":[]}]`)
 	recorder = httptest.NewRecorder()
-	provider.handleResponsesStreamingResponse(recorder, malformed)
+	provider.handleResponsesStreamingResponse(recorder, httptest.NewRequest(http.MethodPost, "/v1/responses", nil), malformed, nil, nil)
 	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), "output[0] message id is required")
 	assert.NotEqual(t, "text/event-stream", recorder.Header().Get("Content-Type"), "validation must happen before SSE headers")
